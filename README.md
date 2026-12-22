@@ -14,15 +14,14 @@ Mac with small example projects. The automated tests also run on Linux. Don't re
 
 ## Install
 
-You need macOS or Linux, and [uv](https://docs.astral.sh/uv/) or [pipx](https://pipx.pypa.io/). detaint isn't on PyPI yet,
-so install it from GitHub:
+You need macOS or Linux, and [uv](https://docs.astral.sh/uv/) or [pipx](https://pipx.pypa.io/). Run one of these:
 
 ```bash
-uv tool install git+https://github.com/RicoKomenda/detaint
+uv tool install detaint
 ```
 
 ```bash
-pipx install git+https://github.com/RicoKomenda/detaint
+pipx install detaint
 ```
 
 Then set it up in your own terminal:

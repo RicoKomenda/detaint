@@ -5,8 +5,4 @@ updates:
     schedule: {interval: monthly}
     groups:
       actions: {patterns: ["*"]}
-  - package-ecosystem: uv
-    directory: /
-    schedule: {interval: monthly}
-    groups:
-      python: {patterns: ["*"]}
+# No entry for uv: detaint has no dependencies, and new versions of the test tools no longer support Python 3.9.
