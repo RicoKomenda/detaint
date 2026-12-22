@@ -8,27 +8,16 @@ import functools
 import getpass
 import json
 import os
-import shlex
 import sys
 import time
 
-from . import clean
+from . import clean, install
 from .adapters import ADAPTERS
 from .replay import replay, verdict
 from .store import Store
-from .text import visible
+from .text import diff, visible
 from .trace import CLEAN_UP, Item, Report, trace
 from .vault import KEEP_DAYS, VaultError, WrongPassphrase
-
-
-def hooks(tool: str) -> str:
-    """Settings that send every event of a tool to the recorder. Printed only, never installed."""
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hook.py")
-    # The recorder itself always ends with 0. If it was moved or removed, Python ends with 2, and agents read that as
-    # "block this step". With 1 they show an error and go on.
-    command = f"{shlex.quote(sys.executable)} -I {shlex.quote(script)} {tool} || exit 1"
-    entry = [{"hooks": [{"type": "command", "command": command, "timeout": 60}]}]
-    return json.dumps({"hooks": dict.fromkeys(ADAPTERS[tool].events, entry)}, indent=2)
 
 
 def _name(item: str, project: str) -> str:
@@ -118,10 +107,12 @@ def _setup(store: Store, keep_days: int | None) -> int:
         print("Keep copies for at least one day.", file=sys.stderr)
         return 2
     if store.vault.exists():
-        if keep_days is None:
-            print("Setup was already done. You can change how long copies are kept with --keep-days.")
-            return 1
-        store.vault.keep(keep_days)
+        if keep_days is not None:
+            store.vault.keep(keep_days)
+            store.tidy(again=True)
+            print(f"Done. Old versions are deleted {keep_days} days after they were replaced.")
+            return 0
+        print("You already chose a passphrase.")
     else:
         print("Copies of your files are encrypted. Choose a passphrase to read them after an incident.")
         print("Store it in your password manager: without it, the copies are lost.")
@@ -133,9 +124,66 @@ def _setup(store: Store, keep_days: int | None) -> int:
             print("These are not the same.", file=sys.stderr)
             return 2
         store.vault.create(first, keep_days or KEEP_DAYS)
-    store.tidy(again=True)
-    print(f"Done. Old versions are deleted {store.vault.settings()['keep_days']} days after they were replaced.")
+        store.tidy(again=True)
+        print(f"Done. Old versions are deleted {keep_days or KEEP_DAYS} days after they were replaced.")
+    return _hooks(True, [])
+
+
+def _hooks(add: bool, tools: list[str]) -> int:
+    """Add the recorder to the tools' settings or take it out. Agents can't do this: it would switch off the log."""
+    if problem := _not_a_person():
+        print(problem, file=sys.stderr)
+        return 2
+    if add and install.temporary():
+        print("This copy of detaint is only temporary. Install it first, then run this again.", file=sys.stderr)
+        return 2
+    tools = tools or install.found()
+    if not tools:
+        print("Neither Claude Code nor Codex was found. You can name the tool, for example:", file=sys.stderr)
+        print(f"detaint hooks {'add' if add else 'remove'} claude-code", file=sys.stderr)
+        return 2
+    return max([_change_hooks(tool, add) for tool in tools])
+
+
+def _change_hooks(tool: str, add: bool) -> int:
+    adapter = ADAPTERS[tool]
+    try:
+        change = install.plan(tool, add)
+        if change is None:
+            print(f"\n{adapter.title}: the hooks are {'already there' if add else 'not there'}.")
+        elif not _agreed(tool, change):
+            print("Not changed." + " Without the hooks, nothing from this tool is recorded." * add)
+            return 1
+        else:
+            install.apply(change)
+            print("Added. " + adapter.after_adding if add else "Removed.")
+    except install.SettingsError as e:
+        print(f"{adapter.title}: {visible(str(e))}", file=sys.stderr)
+        print(f"Nothing was changed. You can do it by hand in {visible(adapter.settings())}", file=sys.stderr)
+        print(f"The hooks are printed by: detaint hooks show {tool}", file=sys.stderr)
+        return 2
+    if add and (off := install.switched_off(tool)):
+        print(f"Warning: hooks are switched off in {visible(adapter.main_settings())}: {off}", file=sys.stderr)
+        return 1
     return 0
+
+
+def _agreed(tool: str, change: install.Change) -> bool:
+    print(f"\n{ADAPTERS[tool].title}: {visible(change.path)}")
+    if change.removes:
+        print("  Takes out detaint's hooks. Everything else in this file stays the same.")
+    else:
+        print(
+            f"  Runs this command at {len(ADAPTERS[tool].events)} points of a session, to record its reads and writes:"
+        )
+        print(f"    {visible(install.command(tool))}")
+        print("  Everything else in this file stays the same.")
+    while True:
+        answer = input(f"{'Remove' if change.removes else 'Add'} them? [y/n, d shows every line] ").strip().lower()
+        if answer in ("y", "n"):
+            return answer == "y"
+        if answer == "d":
+            print(diff((change.old or b"").decode(), change.new.decode(), limit=1000))
 
 
 def _clean(store: Store, sources: list[str]) -> int:
@@ -250,10 +298,11 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="detaint", description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
     source = {"nargs": "+", "help": "part of a URL, file path or command, or item@version"}
-    p = sub.add_parser("setup", help="choose a passphrase for the saved copies and how long to keep them")
+    p = sub.add_parser("setup", help="start here: choose a passphrase and add the hooks to your tools")
     p.add_argument("--keep-days", type=int, help=f"days to keep a version after it was replaced (default {KEEP_DAYS})")
-    p = sub.add_parser("hooks", help="print the hook settings for a tool")
-    p.add_argument("tool", choices=sorted(ADAPTERS))
+    p = sub.add_parser("hooks", help="add detaint to your tools, remove it, or show the settings")
+    p.add_argument("do", choices=("add", "remove", "show"))
+    p.add_argument("tool", nargs="*", help=" or ".join(ADAPTERS) + " (default: every tool that is found)")
     p = sub.add_parser("inputs", help="list what agents read, newest last, to find the bad source")
     p.add_argument("contains", nargs="?", default="")
     p = sub.add_parser("trace", help="list everything written after a source was in view")
@@ -282,14 +331,27 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    if args.cmd == "hooks":
-        print(hooks(args.tool))
-        return 0
     try:
+        if args.cmd == "hooks":
+            return _hooks_command(args.do, args.tool)
         return _run(Store(), args)
     except VaultError as e:
         print(visible(str(e)), file=sys.stderr)
         return 2
+    except (KeyboardInterrupt, EOFError):
+        print("\nStopped.", file=sys.stderr)
+        return 130
+
+
+def _hooks_command(do: str, tools: list[str]) -> int:
+    if unknown := [t for t in tools if t not in ADAPTERS]:
+        print(f"Unknown tool: {visible(unknown[0])}. Known: {', '.join(ADAPTERS)}", file=sys.stderr)
+        return 2
+    if do != "show":
+        return _hooks(do == "add", tools)
+    for tool in tools or install.found() or ADAPTERS:
+        print(json.dumps({"hooks": install.hooks(tool)}, indent=2))
+    return 0
 
 
 def _run(store: Store, args: argparse.Namespace) -> int:
@@ -323,8 +385,16 @@ def _run(store: Store, args: argparse.Namespace) -> int:
                     name = _name(r["item"], s["project"])[:140]
                     print(f"{s['n']:>6}  {when}  {s['tool']:<11} {visible(s['session'][:8])}  {name}")
         return 0
+    last = {s["tool"]: s["time"] for s in store.steps()}
     if not problems:
         print(f"The log is unchanged: {sum(1 for _ in store.steps())} steps.")
+    shown = {"added": "hooks added", "missing": "no hooks, so nothing new is recorded"}
+    for tool in install.found():
+        state = install.state(tool)
+        when = "last recorded " + time.strftime("%Y-%m-%d %H:%M", time.localtime(last[tool])) if tool in last else ""
+        print(f"{ADAPTERS[tool].title}: {shown.get(state, 'hooks need a look')}; {when or 'nothing recorded yet'}")
+        if state == "added" and not when:
+            print("  " + ADAPTERS[tool].after_adding)
     return int(bool(problems))
 
 
@@ -341,6 +411,14 @@ def _problems(store: Store) -> list[str]:
         pass
     if not store.vault.exists():
         found.append("old versions of your files are not saved yet. Run this first: detaint setup")
+    for tool in install.found():
+        title, state, off = ADAPTERS[tool].title, install.state(tool), install.switched_off(tool)
+        if state == "different":
+            found.append(f"the hooks in {title} start another copy of detaint. Renew them: detaint hooks add {tool}")
+        elif state == "unreadable":
+            found.append(f"the settings of {title} can't be read, so its hooks may not work.")
+        elif state == "added" and off:
+            found.append(f"hooks are switched off in {title} ({off}), so nothing is recorded.")
     if missing := int(store.meta("unsaved")):
         found.append(f"{missing} file versions could not be saved, so they can't be restored.")
     return found

@@ -1,6 +1,7 @@
 """Entry point for hooks: python -I hook.py <tool>, with the event as JSON on standard input.
 
-Started by path and with -I, so that a file such as json.py in the project is never imported.
+Started by path or with -m detaint.hook. Always with -I, so that a file such as json.py in the project is never
+imported.
 It never prints and always exits with 0: a problem here must not reach or stop the agent.
 """
 
@@ -15,7 +16,8 @@ def main() -> None:
     try:
         import json
 
-        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        if not __package__:  # started by path, not with -m
+            sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from detaint.adapters import ADAPTERS
         from detaint.recorder import record
         from detaint.store import Store

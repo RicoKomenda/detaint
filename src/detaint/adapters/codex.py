@@ -21,6 +21,11 @@ def codex_home() -> str:
 
 class Codex(HookAdapter):
     name = "codex"
+    title = "Codex"
+    program = "codex"
+    timeouts = {"SessionEnd": 3}  # the most that Codex allows
+    hooks_off = r"^\[features\][^\[]*?^\s*((?:codex_)?hooks\s*=\s*false)"
+    after_adding = "One more step: start Codex, type /hooks and approve them. Codex doesn't run new hooks before that."
     events = (
         "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "SubagentStart", "SubagentStop", "PostCompact",
         "Stop", "SessionEnd",
@@ -34,6 +39,12 @@ class Codex(HookAdapter):
         "Automatic memories: not tested.",
         "Changes inside .git (except hooks and config), node_modules and Python environments.",
     )
+
+    def settings(self) -> str:
+        return os.path.join(codex_home(), "hooks.json")
+
+    def main_settings(self) -> str:
+        return os.path.join(codex_home(), "config.toml")
 
     def places(self, raw: dict[str, Any]) -> list[str]:
         names = (*INSTRUCTIONS, "config.toml", "hooks.json", "skills", "prompts", "rules")

@@ -213,9 +213,14 @@ def test_setup_in_a_terminal(lab, monkeypatch, capsys):
     assert "too short" in terminal(lab, ["setup"], [(first, "short")])[1]
     assert "not the same" in terminal(lab, ["setup"], [(first, PASSPHRASE), (again, PASSPHRASE + "x")])[1]
     assert not lab.store.vault.exists()
-    code, shown = terminal(lab, ["setup", "--keep-days", "30"], [(first, PASSPHRASE), (again, PASSPHRASE)])
-    assert code == 0 and "deleted 30 days after" in shown and PASSPHRASE not in shown
-    assert terminal(lab, ["setup"], [])[0] == 1  # never replaces a key
+    no = ("every line] ", "n")
+    code, shown = terminal(lab, ["setup", "--keep-days", "30"], [(first, PASSPHRASE), (again, PASSPHRASE), no, no])
+    assert code == 1 and "deleted 30 days after" in shown and PASSPHRASE not in shown
+    with open(os.path.join(lab.store.vault.folder, "private.pem"), "rb") as fh:
+        key = fh.read()
+    assert "already chose a passphrase" in terminal(lab, ["setup"], [no, no])[1]
+    with open(os.path.join(lab.store.vault.folder, "private.pem"), "rb") as fh:
+        assert fh.read() == key
     assert terminal(lab, ["setup", "--keep-days", "7"], [])[0] == 0 and lab.store.vault.settings()["keep_days"] == 7
     assert lab.store.unlock(PASSPHRASE) and lab.store.vault.settings()["rounds"] >= 600_000
     for name in ("private.pem", "settings.json"):

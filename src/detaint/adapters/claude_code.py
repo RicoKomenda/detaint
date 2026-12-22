@@ -39,6 +39,10 @@ def main_repository(root: str) -> str:
 
 class ClaudeCode(HookAdapter):
     name = "claude-code"
+    title = "Claude Code"
+    program = "claude"
+    hooks_off = r'("disableAllHooks"\s*:\s*true)'
+    after_adding = "Restart open sessions, so that everything is recorded from their start."
     events = (
         "SessionStart", "InstructionsLoaded", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
         "SubagentStart", "SubagentStop", "PostCompact", "Stop", "SessionEnd",
@@ -52,6 +56,9 @@ class ClaudeCode(HookAdapter):
         "MCP servers added in ~/.claude.json, plugins, and memory moved with autoMemoryDirectory.",
         "Skills and commands that the user starts by typing their name.",
     )
+
+    def settings(self) -> str:
+        return os.path.join(config_dir(), "settings.json")
 
     def places(self, raw: dict[str, Any]) -> list[str]:
         base = config_dir()

@@ -50,7 +50,12 @@ def without_texts(command: str) -> str:
 
 class HookAdapter:
     name = ""
+    title = ""
+    program = ""
     events: tuple[str, ...] = ()
+    timeouts: dict[str, int] = {}  # seconds, for events that need another limit than the usual 60
+    hooks_off = ""  # finds the setting that switches off all hooks
+    after_adding = ""  # what the user still has to do
     blind_spots: tuple[str, ...] = ()
     edit_tools: tuple[str, ...] = ()
     read_only: tuple[str, ...] = ()
@@ -100,6 +105,13 @@ class HookAdapter:
             ev.reads, ev.command = [], None
 
     # what differs per tool
+
+    def settings(self) -> str:
+        """The user's own file with hooks."""
+        raise NotImplementedError
+
+    def main_settings(self) -> str:
+        return self.settings()
 
     def places(self, raw: dict[str, Any]) -> list[str]:
         """Files and folders to watch besides the project."""

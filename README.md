@@ -13,42 +13,61 @@ The name comes from taint tracking: following bad data to everything it touched.
 Mac with small example projects, and the automated tests also pass on Ubuntu 24.04. Don't rely on it alone in a real
 incident.
 
-## Use it
+## Install
 
-Python 3.9 or newer is enough; there is nothing else to install. Run this in this folder first. It makes the `detaint`
-command available in the current terminal:
+You need macOS or Linux, and [uv](https://docs.astral.sh/uv/) or [pipx](https://pipx.pypa.io/). detaint isn't on PyPI yet,
+so run one of these in this folder:
 
 ```bash
-alias detaint="PYTHONPATH='$PWD/src' python3 -m detaint"
+uv tool install .
 ```
 
-1. Set it up. You choose a passphrase for the saved copies of your files, and you need it again after an incident:
+```bash
+pipx install .
+```
 
-   ```bash
-   detaint setup
-   ```
+Then set it up in your own terminal:
 
-   Then print the hook settings and add them to your tool's settings yourself: `~/.claude/settings.json` for Claude Code,
-   `~/.codex/hooks.json` for Codex. Codex asks you to review new hooks with `/hooks`.
-   If you move or remove detaint, change or delete these settings too. Until then, nothing is recorded.
+```bash
+detaint setup
+```
 
-   ```bash
-   detaint hooks claude-code
-   ```
+1. You choose a passphrase for the saved copies of your files. You need it again after an incident.
+2. For each tool it finds, it shows what it will add to your settings and asks first: `~/.claude/settings.json` for Claude
+   Code, `~/.codex/hooks.json` for Codex. Your other settings stay the same. You can answer `d` to see every line.
+3. **Codex needs one more step:** start it, type `/hooks` and approve the new hooks. Before that, it doesn't run them and
+   nothing is recorded.
 
-2. Work as usual. After an incident, find the bad source among everything the agents read:
+`detaint check` shows for each tool whether the hooks are there and when something was last recorded.
+
+To remove detaint, take out the hooks first. Your recordings stay in `~/.detaint` until you delete that folder yourself:
+
+```bash
+detaint hooks remove
+```
+
+```bash
+uv tool uninstall detaint
+```
+
+If the hooks are left behind, the agents keep working, but nothing is recorded. `detaint hooks add codex` adds the hooks to
+one tool only, and `detaint hooks show` prints them if you want to add them by hand.
+
+## Use it
+
+1. Work as usual. After an incident, find the bad source among everything the agents read:
 
    ```bash
    detaint inputs conventions
    ```
 
-3. Trace it. You can name several sources, or one exact version as `item@version`:
+2. Trace it. You can name several sources, or one exact version as `item@version`:
 
    ```bash
    detaint trace http://docs.example/conventions.html
    ```
 
-4. Clean up. Close the agents first, then run this in your own terminal. For each file you see the possible changes as a
+3. Clean up. Close the agents first, then run this in your own terminal. For each file you see the possible changes as a
    diff and choose one. Nothing changes until you type `clean` at the end:
 
    ```bash
@@ -58,13 +77,13 @@ alias detaint="PYTHONPATH='$PWD/src' python3 -m detaint"
    Every file is copied before it is changed. `undo` with the printed ID puts everything back, except files that were
    edited since.
 
-5. Check that nothing is left undecided:
+4. Check that nothing is left undecided:
 
    ```bash
    detaint verify http://docs.example/conventions.html
    ```
 
-6. Test the agent. This runs it several times in a throwaway copy of the project and looks for a text that shows the
+5. Test the agent. This runs it several times in a throwaway copy of the project and looks for a text that shows the
    poison worked. `--compare` also runs it with the poison put back, because a task that never triggers the poison
    proves nothing:
 
@@ -78,7 +97,7 @@ alias detaint="PYTHONPATH='$PWD/src' python3 -m detaint"
    These are real sessions on your account, so they can cost money. The tool asks before it starts them. Options after
    `--` go to the agent, for example `-- --model haiku`.
 
-`check` tells you whether the log was changed or cut.
+`detaint check` also tells you whether the log was changed or cut.
 
 ## What the result means
 
@@ -142,7 +161,7 @@ these commands is used.
 
 ## What it can't see
 
-- Anything that happened before the hooks were installed.
+- Anything that happened before the hooks were added, and anything while they are off or not approved.
 - Files that a shell command opens without naming or printing them.
 - Codex's built-in web search, and the text of Codex's compaction summaries.
 - Changes inside `node_modules`, Python environments and most of `.git`.
@@ -162,9 +181,12 @@ hook event -> adapters/ (one per tool) -> recorder.py -> store.py (SQLite) -> va
                                           trace.py -> clean.py -> replay.py      (all started from cli.py)
 ```
 
+`install.py` adds the hooks to the tools' settings and takes them out again.
+
 A new tool needs one adapter in `src/detaint/adapters/`: translate its events, name the places to watch, and list
-its blind spots. Hooks run on every tool call, so the recorder only uses fast parts of the standard library. An event takes
-about 62 ms, or 79 ms in a project with 5,000 files (Python 3.9 on an Apple silicon Mac; 13 and 23 ms on Linux). A tool call sends two events.
+its settings file and blind spots. Hooks run on every tool call, so the recorder only uses fast parts of the standard
+library. An event takes about 62 ms, or 79 ms in a project with 5,000 files (Python 3.9 on an Apple silicon Mac; 13 and
+23 ms on Linux). A tool call sends two events.
 
 Run the tests with `pytest`. `tests/incident.jsonl` is a real incident, recorded with Claude Code 2.1.206 and Codex 0.179.0.
 
