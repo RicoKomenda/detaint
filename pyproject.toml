@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "agent-recovery"  # working name
+name = "detaint"
 version = "0.1.0.dev0"
-description = "Find and remove what a poisoned input left behind in an AI agent, and keep everything else."
+description = "Remove what poisoned inputs left behind in coding agents, and keep everything else."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -13,10 +13,10 @@ requires-python = ">=3.9"  # the Python that ships with macOS, so that hooks wor
 dependencies = []
 
 [project.scripts]
-agent-recovery = "agent_recovery.cli:main"
+detaint = "detaint.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/agent_recovery"]
+packages = ["src/detaint"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -25,7 +25,7 @@ pythonpath = ["src"]
 [tool.mypy]
 strict = true
 python_version = "3.10"
-files = ["src/agent_recovery"]
+files = ["src/detaint"]
 
 [tool.ruff]
 line-length = 120

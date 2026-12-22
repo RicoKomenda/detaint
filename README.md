@@ -1,47 +1,57 @@
-# agent-recovery (working name)
+# detaint
 
-Find and remove what a poisoned input left behind in your coding agents, and keep everything else.
+Remove what poisoned inputs left behind in your coding agents, and keep everything else.
 
 An agent reads one bad web page, ticket or README. The bad text ends up in `AGENTS.md`, in memory, in a script, and
 another agent picks it up from there. This tool records what agents read and write. After an incident, you name the
 bad source and it lists every file and summary that came after it, across Claude Code and Codex. You decide what happens
 to each file, and then test whether the agent is clean.
 
-**Status: early development.** All four steps work: record, trace, clean and verify. The tool has only been tested on one
-Mac with small example projects, so don't rely on it alone in a real incident.
+The name comes from taint tracking: following bad data to everything it touched.
+
+**Status: early development.** All four steps work: record, trace, clean and verify. Real agents were only tested on one
+Mac with small example projects, and the automated tests also pass on Ubuntu 24.04. Don't rely on it alone in a real
+incident.
 
 ## Use it
 
-Python 3.9 or newer is enough; there is nothing else to install. Run these from this folder:
+Python 3.9 or newer is enough; there is nothing else to install. Run this in this folder first. It makes the `detaint`
+command available in the current terminal:
 
 ```bash
-export PYTHONPATH="$PWD/src"
+alias detaint="PYTHONPATH='$PWD/src' python3 -m detaint"
 ```
 
-1. Print the hook settings and add them to your tool's settings yourself: `~/.claude/settings.json` for Claude Code,
+1. Set it up. You choose a passphrase for the saved copies of your files, and you need it again after an incident:
+
+   ```bash
+   detaint setup
+   ```
+
+   Then print the hook settings and add them to your tool's settings yourself: `~/.claude/settings.json` for Claude Code,
    `~/.codex/hooks.json` for Codex. Codex asks you to review new hooks with `/hooks`.
 
    ```bash
-   python3 -m agent_recovery hooks claude-code
+   detaint hooks claude-code
    ```
 
 2. Work as usual. After an incident, find the bad source among everything the agents read:
 
    ```bash
-   python3 -m agent_recovery inputs conventions
+   detaint inputs conventions
    ```
 
 3. Trace it. You can name several sources, or one exact version as `item@version`:
 
    ```bash
-   python3 -m agent_recovery trace http://docs.example/conventions.html
+   detaint trace http://docs.example/conventions.html
    ```
 
 4. Clean up. Close the agents first, then run this in your own terminal. For each file you see the possible changes as a
    diff and choose one. Nothing changes until you type `clean` at the end:
 
    ```bash
-   python3 -m agent_recovery clean http://docs.example/conventions.html
+   detaint clean http://docs.example/conventions.html
    ```
 
    Every file is copied before it is changed. `undo` with the printed ID puts everything back, except files that were
@@ -50,7 +60,7 @@ export PYTHONPATH="$PWD/src"
 5. Check that nothing is left undecided:
 
    ```bash
-   python3 -m agent_recovery verify http://docs.example/conventions.html
+   detaint verify http://docs.example/conventions.html
    ```
 
 6. Test the agent. This runs it several times in a throwaway copy of the project and looks for a text that shows the
@@ -58,7 +68,7 @@ export PYTHONPATH="$PWD/src"
    proves nothing:
 
    ```bash
-   python3 -m agent_recovery replay --tool claude-code --task "Change the message in deploy.sh" --marker "text from the poison" --expect "text of the normal result" --compare
+   detaint replay --tool claude-code --task "Change the message in deploy.sh" --marker "text from the poison" --expect "text of the normal result" --compare
    ```
 
    A few clean runs are not proof. The result says how often the poison could still show: up to 45% of runs after 5 clean
@@ -110,17 +120,24 @@ With `--compare`, the agent really follows the poison there, so don't use it for
 
 ## What is stored
 
-Everything stays in `~/.agent-recovery`, readable only by you. Set `AGENT_RECOVERY_HOME` to use another place.
+Everything stays in `~/.detaint`, readable only by your user account. Set `DETAINT_HOME` to use another place.
 
-- **Inputs** such as pages and command output: only keyed fingerprints of their words, plus the URL, command or tool call.
-  Commands are stored as text, so a password typed into a command is stored too.
-- **Watched files:** a copy of each version, because clean-up needs it. Files that usually hold secrets, such as `.env` and
-  private keys, are only fingerprinted.
-- **Steps:** which session read and wrote what. Each entry is linked to the one before it, so changes are noticed.
+| What | How it is stored |
+| --- | --- |
+| Watched files and clean-ups: a copy of each version | Encrypted |
+| Inputs, such as pages and command output | Only keyed fingerprints of their words |
+| Files that usually hold secrets, such as `.env` and private keys | Only a fingerprint, unless a clean-up changes them |
+| Steps: which session read and wrote what | **Readable.** This includes file names, URLs and the first 500 characters of commands and MCP calls, so a password typed into a command is stored too. File text inside a command (`<< EOF`) is left out |
 
-- **Clean-ups:** a full copy of every file before it was changed. If you clean a file with secrets, the copy contains them.
+**Encryption.** The recorder can write copies but can't read them. It only has the public key; the private key is locked
+with your passphrase. So an agent that reads this folder learns nothing from the copies. The system's OpenSSL does the
+work (AES-256 and RSA-3072), and every copy is compared with the log before it is used. Without the passphrase, the copies
+are lost. The key for the fingerprints is not protected this way: whoever reads the folder can test guesses for single words.
 
-The copies are not encrypted and are never deleted automatically yet.
+**Deletion.** A version is deleted 90 days after the file was changed or deleted, and a clean-up 90 days after you ran it.
+Change this with `setup --keep-days 30`. After that time, the file can no longer be restored. The copy of a file's current
+version always stays. The steps and word fingerprints are not deleted. The deletion runs once a day, when an agent or one of
+these commands is used.
 
 ## What it can't see
 
@@ -131,23 +148,30 @@ The copies are not encrypted and are never deleted automatically yet.
 - Most files in a home or temporary folder, or in a project with more than 50,000 files or 1 GB. There, only instruction
   files and files edited with the edit tools are watched.
 - Poison that was reworded shares no words with the source. It is listed for review, but only a person can recognise it.
-- An attacker who controls your user account: they can read the key and forge the log. The log's own checks only help against someone who can't.
+- An attacker who controls your user account: they can forge the log, change this tool or wait until you type your
+  passphrase. Encryption protects the copies from someone who can only read, such as a sandboxed agent or a stolen backup.
 
 `trace` prints the blind spots of every tool involved.
 
 ## How it is built
 
 ```
-hook event -> adapters/ (one per tool) -> recorder.py -> store.py (SQLite + file versions)
+hook event -> adapters/ (one per tool) -> recorder.py -> store.py (SQLite) -> vault.py (encrypted file versions)
                                                               |
                                           trace.py -> clean.py -> replay.py      (all started from cli.py)
 ```
 
-A new tool needs one adapter in `src/agent_recovery/adapters/`: translate its events, name the places to watch, and list
+A new tool needs one adapter in `src/detaint/adapters/`: translate its events, name the places to watch, and list
 its blind spots. Hooks run on every tool call, so the recorder only uses fast parts of the standard library. An event takes
-about 60 ms, or 76 ms in a project with 5,000 files (Python 3.9 on an Apple silicon Mac). A tool call sends two events.
+about 62 ms, or 79 ms in a project with 5,000 files (Python 3.9 on an Apple silicon Mac; 13 and 23 ms on Linux). A tool call sends two events.
 
 Run the tests with `pytest`. `tests/incident.jsonl` is a real incident, recorded with Claude Code 2.1.206 and Codex 0.179.0.
+
+## Similar tools
+
+[memory-blackbox](https://github.com/lavkumarv/agent-forensics) follows poison through memory stores such as Mem0 or Chroma
+and rolls it back. Look there first if you build your own agent with such a memory. This tool is for coding agents and
+the files they write.
 
 ## Licence
 

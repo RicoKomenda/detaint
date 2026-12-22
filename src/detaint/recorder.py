@@ -7,6 +7,7 @@ import re
 import time
 
 from .events import INFERRED, RECORDED, UNKNOWN, Event
+from .store import MAX_SAVED
 
 TYPE_CHECKING = False  # importing typing would slow down every tool call
 if TYPE_CHECKING:
@@ -50,7 +51,7 @@ def look(store: Store, project: str, ignore: Iterable[str] = ()) -> None:
     calls = _open_calls(store, project)
     writes = [_attribute(c, calls) for c in changes if c[0] not in ignore]
     if writes:
-        store.add_step(project, "agent-recovery", "look", "main", "look", {"reads": [], "writes": writes})
+        store.add_step(project, "detaint", "look", "main", "look", {"reads": [], "writes": writes})
 
 
 def _record(store: Store, tool: str, ev: Event) -> None:
@@ -165,6 +166,16 @@ def _attribute(change: Change, calls: dict[str, dict[str, Any]]) -> dict[str, An
     }
 
 
+def _shows(result: str, path: str) -> bool:
+    try:
+        if os.path.islink(path) or os.path.getsize(path) > MAX_SAVED:
+            return False
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return any(len(x.strip()) >= 20 and x.strip() in result for x in fh)
+    except OSError:
+        return False
+
+
 def _files_seen(
     store: Store, command: str, result: str, now: dict[str, str], replaced: dict[str, str | None], cwd: str
 ) -> list[dict[str, Any]]:
@@ -178,8 +189,8 @@ def _files_seen(
         if os.path.basename(path) not in names:
             if not result or path not in touched:
                 continue
-            lines = [x.strip() for x in (store.content(read) or "").splitlines()]
-            if not any(len(x) >= 20 and x in result for x in lines):
+            # The old version can't be read back here. If this command replaced it, assume that it was read too.
+            if not replaced.get(path) and not _shows(result, path):
                 continue
         seen.append({"item": "file:" + path, "version": read, "how": INFERRED})
     return seen

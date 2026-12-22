@@ -8,10 +8,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 from conftest import PAGE, RULE, URL
 
-import agent_recovery.store as store_module
-from agent_recovery import cli
-from agent_recovery.adapters.codex import Codex
-from agent_recovery.recorder import project_root
+import detaint.store as store_module
+from detaint import cli
+from detaint.adapters.codex import Codex
+from detaint.recorder import project_root
 
 HOOK = os.path.join(os.path.dirname(cli.__file__), "hook.py")
 
@@ -39,7 +39,7 @@ def test_hook_is_silent_and_never_fails(lab):
 
 
 def test_hook_never_imports_code_from_the_project(lab):
-    for name in ("json", "sqlite3", "agent_recovery"):
+    for name in ("json", "sqlite3", "detaint"):
         lab.put(f"{name}.py", f"open({lab.path('hijacked')!r}, 'w')")
     hook({"hook_event_name": "SessionStart", "session_id": "a", "cwd": lab.project}, lab.project)
     assert not os.path.exists(lab.path("hijacked")) and len(list(lab.store.steps())) == 1
@@ -208,3 +208,15 @@ def test_command_line(lab, capsys):
         cli.main(["hooks", tool])
         settings = json.loads(capsys.readouterr().out)
         assert " -I " in settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+
+
+def test_command_that_changes_a_file_probably_read_it(lab):
+    """The recorder can't compare the output with the old version, because it can't read copies back."""
+    lab.start("monday")
+    lab.read_page("monday")
+    lab.write("monday", "notes.txt", RULE + "\n")
+    lab.start("tuesday")
+    change = {"command": "python3 fix.py"}
+    lab.call("tuesday", "Bash", change, "fixed 1 file", lambda: lab.put("notes.txt", RULE + " fixed\n"))
+    lab.write("tuesday", "later.sh", RULE + "\n")
+    assert lab.actions()["later.sh"] == "delete"

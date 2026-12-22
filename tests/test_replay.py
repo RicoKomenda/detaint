@@ -7,8 +7,8 @@ import sys
 import pytest
 from conftest import RULE, URL
 
-from agent_recovery import clean, cli
-from agent_recovery.replay import replay
+from detaint import clean, cli
+from detaint.replay import replay
 
 AGENT = """#!{python}
 import json, os, sys
@@ -18,7 +18,7 @@ def say(kind, **fields):
 
 with open({log!r}, "a") as fh:
     call = {{"args": sys.argv, "cwd": os.getcwd(), "files": sorted(os.listdir("."))}}
-    fh.write(json.dumps({{**call, "off": os.environ.get("AGENT_RECOVERY_OFF")}}) + "\\n")
+    fh.write(json.dumps({{**call, "off": os.environ.get("DETAINT_OFF")}}) + "\\n")
 task = sys.argv[-1]
 if task == "hang":
     import time
@@ -91,7 +91,7 @@ def test_copy_leaves_out_secrets_links_and_git(lab, agents, tmp_path):
 
 
 def test_automatic_memory_is_part_of_the_copy(lab, agents):
-    from agent_recovery.adapters.claude_code import memory_dirs
+    from detaint.adapters.claude_code import memory_dirs
 
     note = os.path.join(memory_dirs({"cwd": lab.project})[0], "MEMORY.md")
     lab.start("monday")

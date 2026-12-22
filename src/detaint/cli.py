@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import functools
+import getpass
 import json
 import os
 import shlex
@@ -17,6 +18,7 @@ from .replay import replay, verdict
 from .store import Store
 from .text import visible
 from .trace import CLEAN_UP, Item, Report, trace
+from .vault import KEEP_DAYS, VaultError, WrongPassphrase
 
 
 def hooks(tool: str) -> str:
@@ -85,10 +87,63 @@ def _not_a_person() -> str | None:
     return None
 
 
+def _passphrase(question: str = "Passphrase: ") -> str:
+    if not sys.stdin.isatty():
+        raise VaultError("This needs your passphrase, so run it in a terminal.")
+    return getpass.getpass(question)
+
+
+def _unlock(store: Store) -> None:
+    """Ask for the passphrase, because the saved copies can't be read without it."""
+    if not store.vault.exists():
+        return
+    for _ in range(3):
+        try:
+            if not store.unlock(_passphrase()):
+                print("Warning: the public key was replaced. Someone else may be able to read copies saved since then.",
+                      file=sys.stderr)  # fmt: skip
+            return
+        except WrongPassphrase:
+            print("Wrong passphrase.", file=sys.stderr)
+    raise VaultError("Nothing was changed.")
+
+
+def _setup(store: Store, keep_days: int | None) -> int:
+    if problem := _not_a_person():
+        print(problem, file=sys.stderr)
+        return 2
+    if keep_days is not None and keep_days < 1:
+        print("Keep copies for at least one day.", file=sys.stderr)
+        return 2
+    if store.vault.exists():
+        if keep_days is None:
+            print("Setup was already done. You can change how long copies are kept with --keep-days.")
+            return 1
+        store.vault.keep(keep_days)
+    else:
+        print("Copies of your files are encrypted. Choose a passphrase to read them after an incident.")
+        print("Store it in your password manager: without it, the copies are lost.")
+        first = _passphrase("New passphrase (at least 12 characters): ")
+        if len(first) < 12:
+            print("This is too short.", file=sys.stderr)
+            return 2
+        if _passphrase("Again: ") != first:
+            print("These are not the same.", file=sys.stderr)
+            return 2
+        store.vault.create(first, keep_days or KEEP_DAYS)
+    store.tidy(again=True)
+    print(f"Done. Old versions are deleted {store.vault.settings()['keep_days']} days after they were replaced.")
+    return 0
+
+
 def _clean(store: Store, sources: list[str]) -> int:
     if problem := _not_a_person():
         print(problem, file=sys.stderr)
         return 2
+    if not store.vault.exists():
+        print("Clean-up needs a place for its copies. Run this first: detaint setup", file=sys.stderr)
+        return 2
+    _unlock(store)
     report = clean.current_report(store, sources)
     if not report.matched:
         return _not_found()
@@ -112,7 +167,7 @@ def _clean(store: Store, sources: list[str]) -> int:
     result = clean.apply(store, sources, decisions)
     print(f"\nChanged {len(result.changed)} files, kept {len(result.kept)}.")
     if result.changed:
-        print(f"To take this back: agent-recovery undo {result.id}")
+        print(f"To take this back: detaint undo {result.id}")
     for problem in result.failed:
         print("Not changed: " + visible(problem), file=sys.stderr)
     if report.sessions:
@@ -121,6 +176,7 @@ def _clean(store: Store, sources: list[str]) -> int:
 
 
 def _verify(store: Store, sources: list[str]) -> int:
+    _unlock(store)
     report = clean.current_report(store, sources)
     if not report.matched:
         return _not_found()
@@ -131,7 +187,7 @@ def _verify(store: Store, sources: list[str]) -> int:
         print("\n".join(_line(i) for i in left))
         return 1
     print(f"No recorded trace of the source is left: {len(report.by_action('done'))} items are settled.")
-    print("Next, test the agent itself with: agent-recovery replay")
+    print("Next, test the agent itself with: detaint replay")
     return 0
 
 
@@ -151,6 +207,7 @@ def _replay(store: Store, args: argparse.Namespace) -> int:
         if cleanup not in ids:
             print("This clean-up doesn't exist. Known: " + (", ".join(ids) or "none"), file=sys.stderr)
             return 2
+        _unlock(store)
         show_now("With the poison put back:")
         before = replay(store, *given, poisoned_by=cleanup, timeout=args.timeout, say=show_now)
     show_now("As the project is now:")
@@ -173,6 +230,7 @@ def _undo(store: Store, cleanup: str) -> int:
     if input("Type 'undo' to go ahead: ").strip() != "undo":
         print("Nothing was changed.")
         return 1
+    _unlock(store)
     result = clean.undo(store, cleanup)
     print(f"Put back {len(result.changed)} files.")
     for problem in result.failed:
@@ -182,14 +240,16 @@ def _undo(store: Store, cleanup: str) -> int:
 
 def _not_found() -> int:
     print("This source is not in the log. That doesn't mean the agent never saw it.", file=sys.stderr)
-    print("List what was recorded with: agent-recovery inputs", file=sys.stderr)
+    print("List what was recorded with: detaint inputs", file=sys.stderr)
     return 2
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="agent-recovery", description=__doc__)
+    parser = argparse.ArgumentParser(prog="detaint", description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
     source = {"nargs": "+", "help": "part of a URL, file path or command, or item@version"}
+    p = sub.add_parser("setup", help="choose a passphrase for the saved copies and how long to keep them")
+    p.add_argument("--keep-days", type=int, help=f"days to keep a version after it was replaced (default {KEEP_DAYS})")
     p = sub.add_parser("hooks", help="print the hook settings for a tool")
     p.add_argument("tool", choices=sorted(ADAPTERS))
     p = sub.add_parser("inputs", help="list what agents read, newest last, to find the bad source")
@@ -223,7 +283,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "hooks":
         print(hooks(args.tool))
         return 0
-    store = Store()
+    try:
+        return _run(Store(), args)
+    except VaultError as e:
+        print(visible(str(e)), file=sys.stderr)
+        return 2
+
+
+def _run(store: Store, args: argparse.Namespace) -> int:
+    if args.cmd == "setup":
+        return _setup(store, args.keep_days)
+    store.tidy()
     problems = _problems(store)
     for text in problems:
         print("Warning: " + text, file=sys.stderr)
@@ -236,6 +306,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "replay":
         return _replay(store, args)
     if args.cmd == "trace":
+        _unlock(store)
         report = trace(store, args.source)
         if args.json:
             print(json.dumps({**dataclasses.asdict(report), "log_problems": problems}, indent=2))
@@ -266,6 +337,10 @@ def _problems(store: Store) -> list[str]:
         found.append(f"{failed} events could not be recorded, see {store.home}/errors.log. Results may be incomplete.")
     except OSError:
         pass
+    if not store.vault.exists():
+        found.append("old versions of your files are not saved yet. Run this first: detaint setup")
+    if missing := int(store.meta("unsaved")):
+        found.append(f"{missing} file versions could not be saved, so they can't be restored.")
     return found
 
 

@@ -1,8 +1,8 @@
 """The log: a local SQLite database, saved file versions and a secret key.
 
 What an agent read is stored as keyed fingerprints of its words, not as text. Old versions of watched
-files are stored with their content, because clean-up needs them. Files that usually hold secrets are
-only fingerprinted.
+files are stored with their content, because clean-up needs them. They are encrypted, and deleted some time
+after they were replaced. Files that usually hold secrets are only fingerprinted.
 """
 
 from __future__ import annotations
@@ -15,6 +15,8 @@ import os
 import re
 import sqlite3
 import time
+
+from .vault import Vault, VaultError, expand
 
 TYPE_CHECKING = False  # importing typing would slow down every tool call
 if TYPE_CHECKING:
@@ -43,6 +45,8 @@ SECRET_PATHS = ("*/.git/config", "*/.claude/settings*.json", "*/.codex/config.to
 MAX_SAVED = 5_000_000  # larger files are tracked by size and time only, so they cannot be restored
 MAX_FILES = 50_000  # a project with more files or bytes than this is only watched in part
 MAX_BYTES = 1_000_000_000
+PACK_FILES, PACK_BYTES = 200, 4_000_000  # copies are encrypted together in packs of about this size
+DAY = 86_400
 MAX_TEXT = 1_000_000  # characters of one input that are fingerprinted
 
 SCHEMA = """
@@ -54,6 +58,8 @@ CREATE TABLE IF NOT EXISTS roots (project TEXT, path TEXT, PRIMARY KEY (project,
 CREATE TABLE IF NOT EXISTS partial (project TEXT PRIMARY KEY, reason TEXT);
 CREATE TABLE IF NOT EXISTS scanned (path TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS touched (path TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS saved (version TEXT PRIMARY KEY, pack TEXT, place INTEGER, replaced REAL);
+CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value REAL);
 CREATE TABLE IF NOT EXISTS calls (id TEXT PRIMARY KEY, project TEXT, session TEXT, agent TEXT, label TEXT, targets TEXT,
                                   writes INTEGER, time REAL);
 """
@@ -72,14 +78,18 @@ def is_secret(path: str) -> bool:
 
 class Store:
     def __init__(self, home: str | None = None) -> None:
-        self.home = home or os.environ.get("AGENT_RECOVERY_HOME") or os.path.expanduser("~/.agent-recovery")
+        self.home = home or os.environ.get("DETAINT_HOME") or os.path.expanduser("~/.detaint")
         self.objects = os.path.join(self.home, "objects")
         os.makedirs(self.objects, mode=0o700, exist_ok=True)
         os.chmod(self.home, 0o700)
         self.key = self._load_key()
         self.db = sqlite3.connect(os.path.join(self.home, "log.db"), timeout=30, isolation_level=None)
         os.chmod(os.path.join(self.home, "log.db"), 0o600)
+        self.db.execute("PRAGMA secure_delete = ON")  # otherwise deleted rows stay readable in the file
         self.db.executescript(SCHEMA)
+        self.vault = Vault(self.home)
+        self.new: dict[str, bytes] = {}  # contents that are not encrypted yet
+        self.packs: dict[str, list[bytes]] = {}  # packs that were decrypted
 
     def _load_key(self) -> bytes:
         path = os.path.join(self.home, "key")
@@ -99,7 +109,9 @@ class Store:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             yield
+            self._seal()
         except BaseException:
+            self.new = {}
             self.db.execute("ROLLBACK")
             raise
         self.db.execute("COMMIT")
@@ -111,24 +123,130 @@ class Store:
         return hashlib.blake2b(data, key=self.key, digest_size=12).hexdigest()
 
     def save(self, data: bytes) -> str:
+        """Keep a copy. It is written, encrypted, when the lock is released."""
         version = self.version(data)
-        path = os.path.join(self.objects, version)
-        if not os.path.exists(path):
-            tmp = f"{path}.{os.getpid()}"
-            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as fh:
-                fh.write(data)
-            os.replace(tmp, path)
+        if self.vault.exists() and not self.db.execute("SELECT 1 FROM saved WHERE version = ?", (version,)).fetchone():
+            self._keep(version, data)
         return version
 
+    def _keep(self, version: str, data: bytes) -> None:
+        self.new[version] = data
+        if len(self.new) >= PACK_FILES or sum(map(len, self.new.values())) >= PACK_BYTES:
+            self._seal()
+
+    def _seal(self) -> None:
+        if not self.new:
+            return
+        contents, self.new = self.new, {}
+        name = os.urandom(12).hex()
+        try:
+            self.vault.seal(list(contents.values()), os.path.join(self.objects, name))
+        except OSError:  # go on recording: a missing copy is better than a missing step
+            self.db.execute("INSERT INTO meta VALUES ('unsaved', ?) ON CONFLICT (name) DO UPDATE SET value = value + ?",
+                            (len(contents), len(contents)))  # fmt: skip
+            return
+        rows = [(version, name, place) for place, version in enumerate(contents)]
+        self.db.executemany("INSERT OR REPLACE INTO saved VALUES (?, ?, ?, NULL)", rows)
+
+    def meta(self, name: str) -> float:
+        row = self.db.execute("SELECT value FROM meta WHERE name = ?", (name,)).fetchone()
+        return float(row[0]) if row else 0.0
+
     def content(self, version: str | None) -> str | None:
-        """Text of a saved version, or None if its content was not saved."""
+        """Text of a saved version, or None if there is no copy. The vault must be unlocked."""
         if version is None:
             return ""
-        try:
-            with open(os.path.join(self.objects, version), encoding="utf-8", errors="replace") as fh:
-                return fh.read()
-        except OSError:
+        row = self.db.execute("SELECT pack, place FROM saved WHERE version = ?", (version,)).fetchone()
+        if row is None:
             return None
+        if self.vault.secret is None:
+            raise VaultError("the saved copies are locked")
+        self.load([version])
+        try:
+            data = expand(self.packs[row[0]][row[1]])
+        except (VaultError, IndexError):
+            return None
+        return data.decode("utf-8", errors="replace") if self.version(data) == version else None
+
+    def load(self, versions: Iterable[str | None]) -> None:
+        """Decrypt the packs of these versions, several at a time."""
+        wanted = set()
+        for version in versions:
+            row = self.db.execute("SELECT pack FROM saved WHERE version = ?", (version,)).fetchone()
+            if row and row[0] not in self.packs:
+                wanted.add(row[0])
+        if wanted and self.vault.secret is not None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(8) as pool:
+                self.packs.update(zip(wanted, pool.map(self._open, wanted)))
+
+    def _open(self, pack: str) -> list[bytes]:
+        try:
+            return self.vault.open(os.path.join(self.objects, pack))
+        except VaultError:
+            return []
+
+    # deleting old copies
+
+    def unlock(self, passphrase: str) -> bool:
+        return self.vault.unlock(passphrase)
+
+    def tidy(self, now: float | None = None, again: bool = False) -> None:
+        """Once a day: delete copies some time after their file was changed or deleted.
+
+        The copy of a file's current version is always kept, because the next change could be the bad one.
+        """
+        now = time.time() if now is None else now
+        if not self.vault.exists() or (now - self.meta("tidied") < DAY and not again):
+            return
+        cutoff = now - int(self.vault.settings()["keep_days"]) * DAY
+        with self.locked():
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('tidied', ?)", (now,))
+            current: dict[str, list[str]] = {}
+            for path, version in self.db.execute("SELECT path, version FROM files"):
+                if os.path.lexists(path):
+                    current.setdefault(version, []).append(path)
+            saved = dict(self.db.execute("SELECT version, replaced FROM saved"))
+            back = [(v,) for v, replaced in saved.items() if replaced is not None and v in current]
+            gone = [(now, v) for v, replaced in saved.items() if replaced is None and v not in current]
+            self.db.executemany("UPDATE saved SET replaced = NULL WHERE version = ?", back)
+            self.db.executemany("UPDATE saved SET replaced = ? WHERE version = ?", gone)
+            # A pack can only be deleted as a whole, so move current versions out of packs with replaced ones.
+            # They are still on disk, so nothing has to be decrypted. Files without a copy get one here too.
+            mixed = """SELECT version FROM saved WHERE replaced IS NULL AND pack IN
+                       (SELECT pack FROM saved WHERE replaced IS NOT NULL)"""
+            for version in [v for (v,) in self.db.execute(mixed)] + [v for v in current if v not in saved]:
+                self._copy_again(version, current[version])
+            self._seal()
+            self.db.execute(
+                "DELETE FROM saved WHERE pack IN (SELECT pack FROM saved GROUP BY pack HAVING MAX(replaced) < ?)",
+                (cutoff,),
+            )
+        used = {pack for (pack,) in self.db.execute("SELECT pack FROM saved")}
+        for entry in os.scandir(self.objects):
+            if entry.name not in used and now - entry.stat().st_mtime > DAY / 24:  # newer: maybe still being written
+                os.unlink(entry.path)
+        self._tidy_cleanups(cutoff)
+
+    def _copy_again(self, version: str, paths: list[str]) -> None:
+        for path in paths:
+            with contextlib.suppress(OSError):
+                if is_secret(path) or os.path.islink(path) or os.path.getsize(path) > MAX_SAVED:
+                    continue
+                with open(path, "rb") as fh:
+                    data = fh.read()
+                if self.version(data) == version:
+                    return self._keep(version, data)
+
+    def _tidy_cleanups(self, cutoff: float) -> None:
+        folder = os.path.join(self.home, "cleanups")
+        for name in os.listdir(folder) if os.path.isdir(folder) else []:
+            place = os.path.join(folder, name)
+            if os.stat(place).st_mtime < cutoff:
+                for file in os.listdir(place):
+                    os.unlink(os.path.join(place, file))
+                os.rmdir(place)
 
     def fingerprint(self, word: str) -> bytes:
         return hashlib.blake2b(word.encode(errors="replace"), key=self.key, digest_size=8).digest()

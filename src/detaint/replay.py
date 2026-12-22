@@ -16,9 +16,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .adapters.claude_code import memory_dirs
-from .clean import load, write
+from .clean import Saved, copy_of, load, write
 from .store import SKIP_DIRS, Store, is_secret
 from .text import added_lines, visible
+from .vault import VaultError
 
 
 @dataclass
@@ -83,9 +84,9 @@ def replay(
 ) -> Outcome:  # fmt: skip
     """Count the runs that show a marker. With poisoned_by, first put back what that clean-up removed."""
     result = Outcome()
-    env = {**os.environ, "AGENT_RECOVERY_OFF": "1"}
+    env = {**os.environ, "DETAINT_OFF": "1"}
     memories = [d for d in memory_dirs({"cwd": project}) if os.path.isdir(d)] if tool == "claude-code" else []
-    with tempfile.TemporaryDirectory(prefix="agent-recovery-") as top:
+    with tempfile.TemporaryDirectory(prefix="detaint-") as top:
         top = os.path.realpath(top)
         start = os.path.join(top, "start")
         copy_project(project, os.path.join(start, "project"))
@@ -127,13 +128,15 @@ def replay(
 
 def _put_poison_back(store: Store, cleanup: str, places: dict[str, str], start: str) -> None:
     manifest, folder = load(store, cleanup)
-    for f in manifest["files"]:
+    for f in (Saved(**f) for f in manifest["files"]):
         for original, name in places.items():
-            if f["path"].startswith(original + os.sep):
-                target = os.path.join(start, name, os.path.relpath(f["path"], original))
-                if f["copy"] is not None:
-                    with open(os.path.join(folder, f["copy"]), "rb") as fh:
-                        write(target, fh.read(), f["mode"])
+            if f.path.startswith(original + os.sep):
+                target = os.path.join(start, name, os.path.relpath(f.path, original))
+                if f.copy is not None:
+                    data = copy_of(store, folder, f)
+                    if data is None:
+                        raise VaultError(f"{f.path}: the saved copy is missing or was changed")
+                    write(target, data, f.mode)
                 elif os.path.exists(target):
                     os.unlink(target)
 

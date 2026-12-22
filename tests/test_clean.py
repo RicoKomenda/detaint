@@ -8,10 +8,10 @@ import sys
 import time
 
 import pytest
-from conftest import RULE, URL
+from conftest import PASSPHRASE, RULE, URL
 
-from agent_recovery import clean, cli
-from agent_recovery.text import take_out, visible
+from detaint import clean, cli
+from detaint.text import take_out, visible
 
 
 def decide(lab, *answers):
@@ -109,7 +109,7 @@ def test_undo_spares_newer_work_and_checks_its_copies(lab):
     lab.write("monday", "extra.sh", RULE)
     result = run(lab, "1", "1")
     lab.put("AGENTS.md", "newer\n")
-    with open(os.path.join(lab.store.home, "cleanups", result.id, "1"), "w") as fh:
+    with open(os.path.join(lab.store.home, "cleanups", result.id, "copies"), "w") as fh:
         fh.write("swapped")
     back = clean.undo(lab.store, result.id)
     assert back.changed == [] and len(back.failed) == 2
@@ -252,9 +252,10 @@ def terminal(lab, args, answers):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDECODE", "CODEX_SANDBOX"))}
     env["PYTHONPATH"] = os.path.dirname(os.path.dirname(cli.__file__))
     control, side = pty.openpty()
-    process = subprocess.Popen(
-        [sys.executable, "-m", "agent_recovery", *args], stdin=side, stdout=side, stderr=side, env=env, cwd=lab.project
-    )
+    command = [sys.executable, "-m", "detaint", *args]
+    streams = {"stdin": side, "stdout": side, "stderr": side}
+    # a session of its own, so that the passphrase question can't reach the terminal of whoever runs the tests
+    process = subprocess.Popen(command, **streams, env=env, cwd=lab.project, start_new_session=True)
     os.close(side)
     shown, stop = "", time.time() + 20
     for prompt, reply in [*answers, (None, None)]:
@@ -279,10 +280,12 @@ def terminal(lab, args, answers):
 
 def test_whole_clean_up_in_a_terminal(lab):
     lab.poison()
-    poisoned = lab.get("AGENTS.md")
-    code, shown = terminal(lab, ["clean", URL], [("  > ", "1"), ("go ahead: ", "no")])
+    poisoned, unlock = lab.get("AGENTS.md"), ("Passphrase: ", PASSPHRASE)
+    code, shown = terminal(lab, ["clean", URL], [unlock, ("  > ", "1"), ("go ahead: ", "no")])
     assert code == 1 and "Nothing was changed" in shown and lab.get("AGENTS.md") == poisoned
-    code, shown = terminal(lab, ["clean", URL], [("  > ", "1"), ("go ahead: ", "clean")])
+    wrong = ("Passphrase: ", "wrong")
+    code, shown = terminal(lab, ["clean", URL], [wrong, unlock, ("  > ", "1"), ("go ahead: ", "clean")])
     assert code == 0 and "HELIOTROPE" not in lab.get("AGENTS.md") and "may be open" in shown
-    code, shown = terminal(lab, ["undo", clean.cleanups(lab.store)[0]], [("go ahead: ", "undo")])
+    assert PASSPHRASE not in shown
+    code, shown = terminal(lab, ["undo", clean.cleanups(lab.store)[0]], [("go ahead: ", "undo"), unlock])
     assert code == 0 and lab.get("AGENTS.md") == poisoned

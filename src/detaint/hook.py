@@ -9,21 +9,23 @@ import sys
 
 
 def main() -> None:
-    if os.environ.get("AGENT_RECOVERY_OFF"):  # set for the tool's own test runs
+    if os.environ.get("DETAINT_OFF"):  # set for the tool's own test runs
         return
-    home = os.environ.get("AGENT_RECOVERY_HOME") or os.path.expanduser("~/.agent-recovery")
+    home = os.environ.get("DETAINT_HOME") or os.path.expanduser("~/.detaint")
     try:
         import json
 
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        from agent_recovery.adapters import ADAPTERS
-        from agent_recovery.recorder import record
-        from agent_recovery.store import Store
+        from detaint.adapters import ADAPTERS
+        from detaint.recorder import record
+        from detaint.store import Store
 
         adapter = ADAPTERS[sys.argv[1]]
         event = adapter.translate(json.load(sys.stdin))
         if event:
-            record(Store(home), adapter.name, event)
+            store = Store(home)
+            record(store, adapter.name, event)
+            store.tidy()
     except Exception:
         import time
         import traceback

@@ -160,6 +160,7 @@ def weakest(*how: str) -> str:
 def _plan(
     store: Store, changes: list[Change], source_versions: Iterable[Version], first_seen: int, kept: set[Version]
 ) -> list[Item]:
+    store.load([v for _, v in source_versions] + [v for c in changes for v in (c.before, c.version)])
     poison: set[bytes] = set()
     for item, version in source_versions:
         poison |= store.input_words(item, version) or _prints(store, words(store.content(version) or ""))
@@ -224,7 +225,7 @@ def _choose(store: Store, entry: Item, first: Change, last: Change, readable: bo
         who = "an affected session deleted it" if last.status == "affected" else "it was deleted later"
         entry.action, entry.reason = "ask", who
     elif not readable:
-        entry.reason = "its content was not saved, so it could not be compared"
+        entry.reason = "there is no copy of its content, so it could not be compared"
     elif unsure:
         entry.action, entry.reason = "ask", "nobody recorded where some of its content came from"
     elif any(c.status == "built on affected" for c in entry.changes):
@@ -232,7 +233,7 @@ def _choose(store: Store, entry: Item, first: Change, last: Change, readable: bo
     elif entry.shared:
         entry.action = "delete" if first.before is None else "restore"
         if first.before is not None and store.content(first.before) is None:
-            entry.action, entry.reason = "ask", "the version from before was not saved"
+            entry.action, entry.reason = "ask", "there is no copy of the version from before"
 
 
 def _prints(store: Store, found: set[str]) -> set[bytes]:

@@ -18,6 +18,7 @@ from .recorder import look
 from .store import Store, words
 from .text import added_lines, diff, take_out, visible
 from .trace import CLEAN_UP, Item, Report, trace
+from .vault import VaultError, expand
 
 Ask = Callable[[str], str]
 Say = Callable[[str], None]
@@ -46,7 +47,7 @@ class Saved:
     before: str | None  # version before the clean-up
     after: str | None  # version after it
     mode: int | None
-    copy: str | None  # name of the saved copy, None if there was no file
+    copy: int | None  # place in the sealed copies, None if there was no file
 
 
 @dataclass
@@ -168,6 +169,7 @@ def apply(store: Store, sources: list[str], decisions: list[Decision]) -> Result
         folder = os.path.join(store.home, "cleanups", result.id)
     with store.locked():
         saved: list[Saved] = []
+        copies: list[bytes] = []
         todo: list[tuple[Saved, bytes | None]] = []
         kept = []
         for d in decisions:
@@ -184,12 +186,16 @@ def apply(store: Store, sources: list[str], decisions: list[Decision]) -> Result
                 new = None if d.option.text is None else d.option.text.encode("utf-8", errors="surrogateescape")
                 after = store.version(new) if new is not None else None
                 mode = stat.S_IMODE(os.lstat(d.path).st_mode) if data is not None else d.item.mode
-                copy = str(len(saved)) if data is not None else None
-                if copy is not None:
-                    _write_private(os.path.join(folder, copy), data or b"")
+                copy = len(copies) if data is not None else None
+                if data is not None:
+                    copies.append(data)
                 saved.append(Saved(d.path, d.item.project, d.version, after, mode, copy))
                 todo.append((saved[-1], new))
         if saved:
+            os.makedirs(folder, mode=0o700)
+            store.vault.seal(copies, os.path.join(folder, "copies"))
+            if [expand(c) for c in store.vault.open(os.path.join(folder, "copies"))] != copies:
+                raise VaultError("the saved copies can't be read back, so nothing was changed")
             manifest = {"id": result.id, "time": time.time(), "sources": sources, "files": [asdict(s) for s in saved]}
             _write_private(os.path.join(folder, "manifest.json"), json.dumps(manifest, indent=2).encode())
         done = []
@@ -218,6 +224,15 @@ def load(store: Store, cleanup: str) -> tuple[dict[str, Any], str]:
         return json.load(fh), folder
 
 
+def copy_of(store: Store, folder: str, saved: Saved) -> bytes | None:
+    """The file as it was before the clean-up, or None if the copy is missing or was changed."""
+    try:
+        data = expand(store.vault.open(os.path.join(folder, "copies"))[saved.copy or 0])
+    except (OSError, IndexError):
+        return None
+    return data if store.version(data) == saved.before else None
+
+
 def undo(store: Store, cleanup: str) -> Result:
     """Put back what a clean-up changed. Files that were edited since are left alone."""
     manifest, folder = load(store, cleanup)
@@ -227,14 +242,14 @@ def undo(store: Store, cleanup: str) -> Result:
         for s in (Saved(**f) for f in manifest["files"]):
             data = read(s.path)
             now = store.version(data) if data is not None else None
-            old = read(os.path.join(folder, s.copy)) if s.copy is not None else None
+            old = copy_of(store, folder, s) if s.copy is not None else None
             if now == s.before:
                 continue
             if now != s.after:
                 result.failed.append(f"{s.path}: edited after the clean-up, so it was left alone")
             elif problem := _unsafe(s.path):
                 result.failed.append(f"{s.path}: {problem}")
-            elif s.copy is not None and (old is None or store.version(old) != s.before):
+            elif s.copy is not None and old is None:
                 result.failed.append(f"{s.path}: the saved copy is missing or was changed")
             else:
                 try:
@@ -263,7 +278,7 @@ def write(path: str, data: bytes | None, mode: int | None) -> None:
         os.unlink(path)
         return
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.agent-recovery-{os.getpid()}"
+    tmp = f"{path}.detaint-{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with open(fd, "wb") as fh:
@@ -293,4 +308,4 @@ def _log(store: Store, kind: str, cleanup: str, done: list[Saved], kept: list[di
             {"item": "file:" + s.path, "version": s.after, "before": s.before, "how": RECORDED, "by": []} for s in done
         ]
         project = done[0].project if done else ""
-        store.add_step(project, "agent-recovery", f"{kind}-{cleanup}", "main", kind, {"writes": writes, "kept": kept})
+        store.add_step(project, "detaint", f"{kind}-{cleanup}", "main", kind, {"writes": writes, "kept": kept})

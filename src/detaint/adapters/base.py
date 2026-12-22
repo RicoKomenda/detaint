@@ -16,6 +16,7 @@ KINDS = {
     "PostToolUse": "after", "PostToolUseFailure": "after", "SubagentStart": "sub_start", "SubagentStop": "sub_stop",
     "PostCompact": "compact", "Stop": "stop", "SessionEnd": "end",
 }  # fmt: skip
+HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(['\"]?)([A-Za-z_][\w.-]*)\1")
 REACHES_OUT = re.compile(
     r"\b(git\s+push|curl|wget|ssh|scp|rsync|nc|gh|glab|aws|az|gcloud|kubectl|terraform|docker\s+push|npm\s+publish|"
     r"twine|mail|sendmail)\b"
@@ -31,6 +32,20 @@ def text_of(value: Any) -> str:
     if isinstance(value, list):
         return "\n".join(t for t in map(text_of, value) if t)
     return ""
+
+
+def without_texts(command: str) -> str:
+    """Leave out text that a command writes into files (cat > file << EOF), because commands are stored unencrypted."""
+    lines: list[str] = []
+    ends: list[str] = []
+    for line in command.split("\n"):
+        if not ends:
+            lines.append(line)
+            ends = [tag for _, tag in HEREDOC.findall(line)]
+            lines += ["[text not stored]"] * bool(ends)
+        elif line.strip() == ends[0]:
+            lines.append(ends.pop(0))
+    return "\n".join(lines)
 
 
 class HookAdapter:
@@ -66,16 +81,18 @@ class HookAdapter:
         ev.call = str(raw.get("tool_use_id", ""))
         ev.writes = tool not in self.read_only
         command = str(args.get("command", ""))
-        ev.label = f"{tool}: {command}" if command else f"{tool} {json.dumps(given, ensure_ascii=False)}"
         if tool in self.edit_tools:
             ev.targets = self.edited_files(args)
+            ev.label = f"{tool} {', '.join(ev.targets)}"  # not the text: labels are stored unencrypted
             return
+        shown = without_texts(command)
+        ev.label = f"{tool}: {shown}" if command else f"{tool} {json.dumps(given, ensure_ascii=False)}"
         if tool.startswith("mcp__"):
             ev.external = True
             ev.reads = [Read(item=ev.label.replace("mcp__", "mcp:", 1), text=result)]
         elif command:
             ev.external = bool(REACHES_OUT.search(command))
-            ev.reads = [Read(item=f"shell:{command}", text=result)]
+            ev.reads = [Read(item=f"shell:{shown}", text=result)]
             ev.command, ev.result = command, result
         else:
             ev.reads = self.other_reads(tool, args, result) or [Read(item=f"tool:{ev.label}", text=result)]
