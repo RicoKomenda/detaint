@@ -4,16 +4,36 @@ build-backend = "hatchling.build"
 
 [project]
 name = "detaint"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "Remove what poisoned inputs left behind in coding agents, and keep everything else."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.9"  # the Python that ships with macOS, so that hooks work without an install
+authors = [{ name = "detaint contributors" }]
+keywords = ["security", "ai agents", "prompt injection", "memory poisoning", "incident response", "claude code", "codex"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Topic :: Security",
+  "Programming Language :: Python :: 3",
+  "Typing :: Typed",
+]
 dependencies = []
 
 [project.scripts]
 detaint = "detaint.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/RicoKomenda/detaint"
+Changelog = "https://github.com/RicoKomenda/detaint/blob/main/CHANGELOG.md"
+Issues = "https://github.com/RicoKomenda/detaint/issues"
+
+[dependency-groups]
+dev = ["mypy>=1.11", "pytest>=8", "ruff>=0.6"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/detaint"]

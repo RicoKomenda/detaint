@@ -10,20 +10,19 @@ to each file, and then test whether the agent is clean.
 The name comes from taint tracking: following bad data to everything it touched.
 
 **Status: early development.** All four steps work: record, trace, clean and verify. Real agents were only tested on one
-Mac with small example projects, and the automated tests also pass on Ubuntu 24.04. Don't rely on it alone in a real
-incident.
+Mac with small example projects. The automated tests also run on Linux. Don't rely on it alone in a real incident.
 
 ## Install
 
 You need macOS or Linux, and [uv](https://docs.astral.sh/uv/) or [pipx](https://pipx.pypa.io/). detaint isn't on PyPI yet,
-so run one of these in this folder:
+so install it from GitHub:
 
 ```bash
-uv tool install .
+uv tool install git+https://github.com/RicoKomenda/detaint
 ```
 
 ```bash
-pipx install .
+pipx install git+https://github.com/RicoKomenda/detaint
 ```
 
 Then set it up in your own terminal:
@@ -188,7 +187,7 @@ its settings file and blind spots. Hooks run on every tool call, so the recorder
 library. An event takes about 62 ms, or 79 ms in a project with 5,000 files (Python 3.9 on an Apple silicon Mac; 13 and
 23 ms on Linux). A tool call sends two events.
 
-Run the tests with `pytest`. `tests/incident.jsonl` is a real incident, recorded with Claude Code 2.1.206 and Codex 0.179.0.
+Run the tests with `uv run pytest`. `tests/incident.jsonl` is a real incident, recorded with Claude Code 2.1.206 and Codex 0.179.0.
 
 ## Similar tools
 
