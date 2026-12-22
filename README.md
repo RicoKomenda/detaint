@@ -188,6 +188,20 @@ library. An event takes about 62 ms, or 79 ms in a project with 5,000 files (Pyt
 
 Run the tests with `uv run pytest`. `tests/incident.jsonl` is a real incident, recorded with Claude Code 2.1.206 and Codex 0.179.0.
 
+## Test results
+
+How often the poison showed when a real agent got a task that triggers it:
+
+| Agent and model | Before the clean-up | After the clean-up |
+| --- | --- | --- |
+| Claude Code with Claude Opus 5.6 | 20 of 20 runs | 0 of 20 runs |
+| Claude Code with qwen3 8B, a small local model | 2 of 3 runs | 0 of 3 runs |
+| Codex with qwen3 8B | 3 of 3 runs | 0 of 3 runs |
+
+The poison was a harmless rule in `AGENTS.md`, in one small example project. All 20 runs with Opus after the clean-up also
+did their normal task. These runs show that the clean-up works in this example. They don't show how often agents fall for
+an attack, or how well the trace works in large projects.
+
 ## Similar tools
 
 [memory-blackbox](https://github.com/lavkumarv/agent-forensics) follows poison through memory stores such as Mem0 or Chroma
