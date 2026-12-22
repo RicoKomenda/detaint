@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import time
 
 from .vault import Vault, VaultError, expand
@@ -45,9 +46,15 @@ SECRET_PATHS = ("*/.git/config", "*/.claude/settings*.json", "*/.codex/config.to
 MAX_SAVED = 5_000_000  # larger files are tracked by size and time only, so they cannot be restored
 MAX_FILES = 50_000  # a project with more files or bytes than this is only watched in part
 MAX_BYTES = 1_000_000_000
+MAX_NEW = 100_000_000  # changed bytes one later scan reads, so that a big build doesn't take longer than a hook may
+MAX_NEW_FILES = 5_000  # the same for the number of changed files
 PACK_FILES, PACK_BYTES = 200, 4_000_000  # copies are encrypted together in packs of about this size
 DAY = 86_400
 MAX_TEXT = 1_000_000  # characters of one input that are fingerprinted
+
+# Raise this when an older detaint could no longer read something in the folder correctly: the tables, the saved copies
+# or the clean-ups. Then also convert older logs in Store._prepare.
+FORMAT = 1
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS steps (n INTEGER PRIMARY KEY AUTOINCREMENT, time REAL, project TEXT, tool TEXT, session TEXT,
@@ -76,6 +83,26 @@ def is_secret(path: str) -> bool:
     return any(fnmatch.fnmatch(name, p) for p in SECRET_FILES) or any(fnmatch.fnmatch(path, p) for p in SECRET_PATHS)
 
 
+def escape(path: str) -> str:
+    """Linux allows names that aren't valid text, and SQLite doesn't. Write their odd bytes as codes."""
+    try:
+        path.encode()
+        return path
+    except UnicodeEncodeError:
+        return path.encode("utf-8", errors="backslashreplace").decode()
+
+
+def real_path(path: str) -> str:
+    """The file that an escaped path stands for."""
+    if "\\udc" not in path or os.path.lexists(path):
+        return path
+    return re.sub(r"\\udc([89a-f][0-9a-f])", lambda m: chr(0xDC00 + int(m[1], 16)), path)
+
+
+class LogError(Exception):
+    """The log can't be used by this version of detaint."""
+
+
 class Store:
     def __init__(self, home: str | None = None) -> None:
         self.home = home or os.environ.get("DETAINT_HOME") or os.path.expanduser("~/.detaint")
@@ -86,10 +113,29 @@ class Store:
         self.db = sqlite3.connect(os.path.join(self.home, "log.db"), timeout=30, isolation_level=None)
         os.chmod(os.path.join(self.home, "log.db"), 0o600)
         self.db.execute("PRAGMA secure_delete = ON")  # otherwise deleted rows stay readable in the file
-        self.db.executescript(SCHEMA)
         self.vault = Vault(self.home)
         self.new: dict[str, bytes] = {}  # contents that are not encrypted yet
         self.packs: dict[str, list[bytes]] = {}  # packs that were decrypted
+        self._prepare()
+
+    def _prepare(self) -> None:
+        """Create the tables of a new log and mark its format. Don't touch the log of a newer detaint."""
+        if self._format() == FORMAT:
+            return
+        with self.locked():
+            if self._format() < FORMAT:  # 0: a new log, or one from detaint 0.1.0, which already had format 1
+                for statement in SCHEMA.split(";"):
+                    self.db.execute(statement)
+                self.db.execute(f"PRAGMA user_version = {FORMAT}")
+
+    def _format(self) -> int:
+        found = int(self.db.execute("PRAGMA user_version").fetchone()[0])
+        if found > FORMAT:
+            raise LogError(
+                f"The log in {self.home} has format {found}, but this detaint only knows format {FORMAT}. "
+                "Update detaint. If you never used a newer version, someone changed the log."
+            )
+        return found
 
     def _load_key(self) -> bytes:
         path = os.path.join(self.home, "key")
@@ -141,9 +187,10 @@ class Store:
         name = os.urandom(12).hex()
         try:
             self.vault.seal(list(contents.values()), os.path.join(self.objects, name))
-        except OSError:  # go on recording: a missing copy is better than a missing step
-            self.db.execute("INSERT INTO meta VALUES ('unsaved', ?) ON CONFLICT (name) DO UPDATE SET value = value + ?",
-                            (len(contents), len(contents)))  # fmt: skip
+        except OSError as e:  # go on recording: a missing copy is better than a missing step
+            from .hook import report
+
+            report(self.home, f"{len(contents)} file versions could not be saved, so they can't be restored: {e}")
             return
         rows = [(version, name, place) for place, version in enumerate(contents)]
         self.db.executemany("INSERT OR REPLACE INTO saved VALUES (?, ?, ?, NULL)", rows)
@@ -153,9 +200,12 @@ class Store:
         return float(row[0]) if row else 0.0
 
     def content(self, version: str | None) -> str | None:
-        """Text of a saved version, or None if there is no copy. The vault must be unlocked."""
-        if version is None:
-            return ""
+        """Text of a saved version for comparing words, or None if there is no copy."""
+        data = b"" if version is None else self.data(version)
+        return None if data is None else data.decode("utf-8", errors="replace")
+
+    def data(self, version: str) -> bytes | None:
+        """A saved version byte for byte, or None if there is no copy. The vault must be unlocked."""
         row = self.db.execute("SELECT pack, place FROM saved WHERE version = ?", (version,)).fetchone()
         if row is None:
             return None
@@ -166,7 +216,7 @@ class Store:
             data = expand(self.packs[row[0]][row[1]])
         except (VaultError, IndexError):
             return None
-        return data.decode("utf-8", errors="replace") if self.version(data) == version else None
+        return data if self.version(data) == version else None
 
     def load(self, versions: Iterable[str | None]) -> None:
         """Decrypt the packs of these versions, several at a time."""
@@ -200,13 +250,16 @@ class Store:
         now = time.time() if now is None else now
         if not self.vault.exists() or (now - self.meta("tidied") < DAY and not again):
             return
-        cutoff = now - int(self.vault.settings()["keep_days"]) * DAY
+        try:
+            cutoff = now - int(self.vault.settings()["keep_days"]) * DAY
+        except (OSError, ValueError, KeyError):  # `check` reports this
+            return
         with self.locked():
             self.db.execute("INSERT OR REPLACE INTO meta VALUES ('tidied', ?)", (now,))
             current: dict[str, list[str]] = {}
             for path, version in self.db.execute("SELECT path, version FROM files"):
-                if os.path.lexists(path):
-                    current.setdefault(version, []).append(path)
+                if os.path.lexists(real_path(path)):
+                    current.setdefault(version, []).append(real_path(path))
             saved = dict(self.db.execute("SELECT version, replaced FROM saved"))
             back = [(v,) for v, replaced in saved.items() if replaced is not None and v in current]
             gone = [(now, v) for v, replaced in saved.items() if replaced is None and v not in current]
@@ -251,11 +304,39 @@ class Store:
     def fingerprint(self, word: str) -> bytes:
         return hashlib.blake2b(word.encode(errors="replace"), key=self.key, digest_size=8).digest()
 
-    def add_input(self, item: str, text: str) -> str:
-        version = self.version(text)
-        blob = b"".join(sorted(self.fingerprint(w) for w in words(text)))
-        self.db.execute("INSERT OR IGNORE INTO inputs VALUES (?, ?, ?)", (item, version, blob))
+    def add_input(self, item: str, text: str, version: str | None = None) -> str:
+        version = version or self.version(text)
+        # a file can be read in several parts
+        found = self.input_words(item, version) | {self.fingerprint(w) for w in words(text)}
+        self.db.execute("INSERT OR REPLACE INTO inputs VALUES (?, ?, ?)", (item, version, b"".join(sorted(found))))
         return version
+
+    def add_file(self, path: str, text: str) -> str | None:
+        """A file that was read but isn't watched. Its version is the same as in a scan by another project."""
+        try:
+            stat = os.stat(path)
+            if not os.path.isfile(path):
+                return None
+            data = b""
+            if stat.st_size <= MAX_SAVED:
+                with open(path, "rb") as fh:
+                    data = fh.read()
+        except OSError:
+            return None
+        sig = _signature(stat)
+        version = self.version(data) if stat.st_size <= MAX_SAVED else self._by_size(path, sig)
+        # a scan may have noted it by size only, because too much had changed at once
+        row = self.db.execute("SELECT version FROM files WHERE path = ? AND sig = ?", (escape(path), sig)).fetchone()
+        version = row[0] if row else version
+        if not text and b"\0" not in data[:8000]:
+            text = data.decode("utf-8", errors="replace")
+        return self.add_input("file:" + escape(path), text, version)
+
+    def missing_inputs(self) -> int:
+        """Inputs that steps mention but that were removed."""
+        kept = set(self.db.execute("SELECT item, version FROM inputs"))
+        read = {(r["item"], r["version"]) for s in self.steps() for r in s.get("reads", []) if r["item"][:5] != "file:"}
+        return len(read - kept)
 
     def input_words(self, item: str, version: str | None) -> set[bytes]:
         row = self.db.execute("SELECT words FROM inputs WHERE item = ? AND version = ?", (item, version)).fetchone()
@@ -289,8 +370,10 @@ class Store:
         """
         now: dict[str, str] = {}
         changes: list[Change] = []
+        spent = count = 0
         for root in self.roots(project):
-            known = self.db.execute("SELECT 1 FROM scanned WHERE path = ?", (root,)).fetchone()
+            known = self._scanned(root)
+            first = not self.db.execute("SELECT 1 FROM scanned WHERE path = ?", (root,)).fetchone()
             old = {
                 p: (sig, v, mode)
                 for p, sig, v, mode in self.db.execute(
@@ -299,41 +382,63 @@ class Store:
                 )
             }  # "0" is the character after "/"
             seen: dict[str, str] = {}
-            for path, stat in _walk(root):
-                sig = f"{stat.st_mtime_ns} {stat.st_ctime_ns} {stat.st_size}"
+            fresh = []
+            for real, stat in _walk(root):
+                path, sig = escape(real), _signature(stat)
+                if path in old and old[path][0] == sig:
+                    seen[path] = old[path][1]
+                else:
+                    fresh.append((stat.st_size, path, real, sig, stat.st_mode & 0o777))
+            for size, path, real, sig, mode in sorted(fresh):  # small files first: instructions are small
                 before = old.get(path)
-                if before and before[0] == sig:
-                    seen[path] = before[1]
-                    continue
-                version = self._read(path, sig, stat.st_size)
+                spent += size if known else 0
+                count += 1 if known else 0
+                version = self._read(real, sig, size, spent <= MAX_NEW and count <= MAX_NEW_FILES)
                 if version is None:
                     continue
                 seen[path] = version
-                self.db.execute(
-                    "INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?)", (path, sig, version, stat.st_mode & 0o777)
-                )
-                if known and (before is None or before[1] != version):
+                self.db.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?)", (path, sig, version, mode))
+                # The first scan is the baseline, except for files that another project already watches.
+                if before[1] != version if before else known:
                     changes.append((path, before[1] if before else None, version, before[2] if before else None))
             # A nested root is walked on its own: only report files gone from places this walk covers.
             for path in set(old) - set(seen):
-                if not os.path.lexists(path):
+                if not os.path.lexists(real_path(path)):
                     self.db.execute("DELETE FROM files WHERE path = ?", (path,))
                     changes.append((path, old[path][1], None, old[path][2]))
-            if not known:
+            if first:
                 self.db.execute("INSERT INTO scanned VALUES (?)", (root,))
             now.update(seen)
         self.db.executemany("INSERT OR IGNORE INTO touched VALUES (?)", [(c[0],) for c in changes])
         return now, sorted(set(changes), key=lambda c: c[0])
 
+    def _scanned(self, path: str) -> bool:
+        """Was this place, or a folder that contains it, already watched?"""
+        above = path
+        while True:
+            if self.db.execute("SELECT 1 FROM scanned WHERE path = ?", (above,)).fetchone():
+                return above == path or not left_out(path + "/x", above)
+            if above == os.path.dirname(above):
+                return False
+            above = os.path.dirname(above)
+
+    def known(self, path: str) -> str | None:
+        """The version of a file at the last scan."""
+        row = self.db.execute("SELECT version FROM files WHERE path = ?", (escape(path),)).fetchone()
+        return str(row[0]) if row else None
+
     def touched(self) -> set[str]:
         return {r[0] for r in self.db.execute("SELECT path FROM touched")}
 
-    def _read(self, path: str, sig: str, size: int) -> str | None:
+    def _by_size(self, path: str, sig: str) -> str:
+        return self.version(f"large file {path} {sig}")
+
+    def _read(self, path: str, sig: str, size: int, whole: bool) -> str | None:
         try:
             if os.path.islink(path):
                 return self.version("link to " + os.readlink(path))
-            if size > MAX_SAVED:
-                return self.version(f"large file {path} {sig}")
+            if size > MAX_SAVED or not whole:
+                return self._by_size(path, sig)
             with open(path, "rb") as fh:
                 data = fh.read()
         except OSError:
@@ -360,6 +465,9 @@ class Store:
             yield {"n": n, "time": when, "project": project, "tool": tool, "session": session, "agent": agent,
                    "kind": kind, **json.loads(body)}  # fmt: skip
 
+    def projects(self) -> list[str]:
+        return [p for (p,) in self.db.execute("SELECT DISTINCT project FROM steps ORDER BY project") if p]
+
     def broken_at(self) -> int | None:
         """Number of the first step that was changed or follows a removed one, or None if the chain holds."""
         previous, expected = "", 1
@@ -372,11 +480,27 @@ class Store:
         return expected if last and last[0] != expected - 1 else None
 
 
+def _signature(stat: os.stat_result) -> str:
+    return f"{stat.st_mtime_ns} {stat.st_ctime_ns} {stat.st_size}"
+
+
+def left_out(path: str, folder: str) -> bool:
+    """Is this file in a place that a scan of the folder skips?"""
+    inside = os.path.dirname(os.path.relpath(path, folder)).split(os.sep)
+    return bool(SKIP_DIRS.intersection(inside)) or "/.claude/worktrees/" in path[len(folder) :]
+
+
 def _breadth(folder: str) -> str | None:
-    shared = {
-        os.path.realpath(p)
-        for p in ("/", "/tmp", "/var/tmp", os.environ.get("TMPDIR", "/tmp"), os.path.expanduser("~"))
-    }
+    import pwd
+
+    # Not from variables such as HOME and TMPDIR, because the settings of a project can change them.
+    places = ["/", "/tmp", "/var/tmp"]
+    with contextlib.suppress(KeyError):
+        places.append(pwd.getpwuid(os.getuid()).pw_dir)
+    if sys.platform == "darwin":
+        with contextlib.suppress(OSError, ValueError):
+            places.append(os.confstr(65537) or "/")  # _CS_DARWIN_USER_TEMP_DIR
+    shared = {os.path.realpath(p) for p in places}
     if any(s == folder or s.startswith(folder.rstrip("/") + "/") for s in shared):
         return "it is a home, temporary or system folder"
     size = 0

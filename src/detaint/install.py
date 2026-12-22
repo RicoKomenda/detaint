@@ -35,9 +35,11 @@ def command(tool: str) -> str:
     start = shlex.quote(os.path.join(here, "hook.py"))
     if sys.prefix != sys.base_prefix and os.path.basename(os.path.dirname(here)) == "site-packages":
         start = "-m detaint.hook"  # the path contains the Python version, so it could change with an upgrade
+    home = os.path.abspath(os.environ.get("DETAINT_HOME") or os.path.expanduser("~/.detaint"))
+    folder = os.path.dirname(ADAPTERS[tool].settings())
     # The recorder itself always ends with 0. If it was moved or removed, Python may end with 2, and agents read that
     # as "block this step". With 1 they show an error and go on.
-    return f"{shlex.quote(sys.executable)} -I {start} {tool} || exit 1"
+    return f"{shlex.quote(sys.executable)} -I {start} {tool} {shlex.quote(home)} {shlex.quote(folder)} || exit 1"
 
 
 def hooks(tool: str) -> dict[str, Any]:
@@ -68,10 +70,10 @@ def state(tool: str) -> str:
     return _state(settings, tool)
 
 
-def switched_off(tool: str) -> str:
-    """The setting that keeps all hooks of this tool from running, if there is one in the user's own settings."""
+def switched_off(tool: str, path: str = "") -> str:
+    """The setting that keeps all hooks of this tool from running, if it is in this file or the user's own settings."""
     try:
-        with open(ADAPTERS[tool].main_settings(), encoding="utf-8") as fh:
+        with open(path or ADAPTERS[tool].main_settings(), encoding="utf-8") as fh:
             text = fh.read()
     except (OSError, UnicodeDecodeError):
         return ""

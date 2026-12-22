@@ -3,12 +3,13 @@
 import os
 import shutil
 import subprocess
+import time
 
 import pytest
 from conftest import PASSPHRASE, RULE, URL
 from test_clean import run, terminal
 
-from detaint import clean, cli
+from detaint import clean, cli, vault
 from detaint.adapters.base import without_texts
 from detaint.store import DAY, PACK_FILES, Store
 from detaint.vault import Vault, VaultError, WrongPassphrase
@@ -133,7 +134,9 @@ def test_recording_goes_on_if_encryption_fails(lab, monkeypatch, capsys):
     item = lab.report().items[0]
     assert (item.action, item.reason) == ("review", "there is no copy of its content, so it could not be compared")
     monkeypatch.setenv("DETAINT_HOME", lab.store.home)
-    assert cli.main(["check"]) == 1 and "could not be saved" in capsys.readouterr().err
+    assert cli.main(["check"]) == 1 and "problems while recording" in capsys.readouterr().err
+    with open(os.path.join(lab.store.home, "errors.log")) as fh:
+        assert "could not be saved" in fh.read()
 
 
 def test_clean_up_changes_nothing_if_its_copies_fail(lab, monkeypatch):
@@ -248,3 +251,17 @@ def test_reading_needs_a_terminal(lab, monkeypatch, capsys):
     monkeypatch.undo()
     monkeypatch.setenv("DETAINT_HOME", lab.store.home)
     assert cli.main(["trace", URL]) == 2 and "run it in a terminal" in capsys.readouterr().err
+
+
+def test_setup_that_fails_leaves_nothing_behind(tmp_path, monkeypatch):
+    monkeypatch.setattr(vault, "TOOLS", ())
+    with pytest.raises(VaultError, match="not found"):
+        Vault(str(tmp_path)).create("x" * 12)
+    assert os.listdir(tmp_path) == []
+
+
+def test_missing_vault_settings_are_reported_but_recording_goes_on(lab, capsys):
+    lab.start("s")
+    os.unlink(os.path.join(lab.store.vault.folder, "settings.json"))
+    lab.store.tidy(now=time.time() + 5 * 86400)
+    assert cli.main(["check"]) == 1 and "can't be opened any more" in capsys.readouterr().err

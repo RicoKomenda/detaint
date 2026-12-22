@@ -29,10 +29,12 @@ def memory_dirs(raw: dict[str, Any]) -> list[str]:
 
 def main_repository(root: str) -> str:
     """For a git worktree, the repository it belongs to."""
+    if not os.path.isfile(os.path.join(root, ".git")):  # a normal repository: .git is a folder
+        return root
     try:
-        with open(os.path.join(root, ".git"), encoding="utf-8") as fh:
+        with open(os.path.join(root, ".git"), encoding="utf-8", errors="replace") as fh:
             link = fh.read().partition("gitdir:")[2].strip()
-    except OSError:  # a normal repository: .git is a folder
+    except OSError:
         return root
     return link.split("/.git/worktrees/")[0] if "/.git/worktrees/" in link else root
 
@@ -41,7 +43,9 @@ class ClaudeCode(HookAdapter):
     name = "claude-code"
     title = "Claude Code"
     program = "claude"
+    folder_variable = "CLAUDE_CONFIG_DIR"
     hooks_off = r'("disableAllHooks"\s*:\s*true)'
+    project_settings = (".claude/settings.json", ".claude/settings.local.json")
     after_adding = "Restart open sessions, so that everything is recorded from their start."
     events = (
         "SessionStart", "InstructionsLoaded", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
@@ -63,10 +67,21 @@ class ClaudeCode(HookAdapter):
     def places(self, raw: dict[str, Any]) -> list[str]:
         base = config_dir()
         names = ("CLAUDE.md", "AGENTS.md", "settings.json", "rules", "skills", "agents", "commands")
-        return [os.path.join(base, n) for n in names] + memory_dirs(raw)
+        found = [os.path.join(base, n) for n in names] + memory_dirs(raw)
+        folder = os.path.dirname(project_root(raw.get("cwd") or "."))
+        while True:  # Claude Code also loads these from every folder above the project
+            found += [os.path.join(folder, n) for n in ("CLAUDE.md", "CLAUDE.local.md")]
+            if folder == os.path.dirname(folder):
+                return found
+            folder = os.path.dirname(folder)
 
     def loaded_at_start(self, raw: dict[str, Any]) -> list[str]:
         return [os.path.join(d, "MEMORY.md") for d in memory_dirs(raw)]  # instruction files have their own event
+
+    def attached(self, prompt: str) -> list[Read]:
+        """Files that are mentioned as @path."""
+        named = re.findall(r"""(?:^|\s)@("[^"\n]+"|[^\s"]+)""", prompt)
+        return [Read(path=n.strip('"').split("#L")[0].rstrip(".,;:!?)"), how=INFERRED) for n in named[:50]]
 
     def edited_files(self, args: dict[str, Any]) -> list[str]:
         return [p for p in (args.get("file_path"), args.get("notebook_path")) if p]

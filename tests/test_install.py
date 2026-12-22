@@ -169,13 +169,14 @@ def test_codex_gets_a_shorter_limit_at_the_end(lab):
     assert limits["SessionEnd"] == 3 and limits["Stop"] == 60  # Codex warns at every start about more than 3
 
 
-def test_installed_copy_is_started_by_name(monkeypatch):
+def test_installed_copy_is_started_by_name(lab, monkeypatch):
+    monkeypatch.setenv("DETAINT_HOME", "/my log")
     assert HOOK in install.command("codex")
     monkeypatch.setattr(install, "__file__", "/tools/detaint/lib/python3.13/site-packages/detaint/install.py")
     monkeypatch.setattr(sys, "prefix", "/tools/detaint")
-    assert install.command("codex") == f"{sys.executable} -I -m detaint.hook codex || exit 1"
+    assert install.command("codex") == f"{sys.executable} -I -m detaint.hook codex '/my log' {lab.codex} || exit 1"
     monkeypatch.setattr(sys, "prefix", sys.base_prefix)  # pip install --user: -I would not find it by name
-    assert "site-packages/detaint/hook.py codex" in install.command("codex")
+    assert f"site-packages/detaint/hook.py codex '/my log' {lab.codex}" in install.command("codex")
 
 
 @pytest.mark.parametrize("tool", list(ADAPTERS))
@@ -185,3 +186,22 @@ def test_leftover_hook_does_not_block_the_agent(lab, tmp_path, tool):
     assert gone != command
     for text, code in ((command, 0), (gone, 1)):  # 2 would block every prompt and tool call
         assert subprocess.run(text, shell=True, input="{}", text=True, capture_output=True).returncode == code
+
+
+def test_hooks_from_the_first_release_need_to_be_renewed(lab, capsys):
+    """They don't say where the log is, so the settings of a project could move it."""
+    path = os.path.join(lab.claude, "settings.json")
+    old = json.dumps({"hooks": install.hooks("claude-code")}).replace(f" {lab.store.home} {lab.claude} ||", " ||")
+    put(path, old)
+    assert install.state("claude-code") == "different" and cli.main(["check"]) == 1
+    assert "Renew: detaint hooks add claude-code" in capsys.readouterr().err
+    code, shown = terminal(lab, ["hooks", "add", "claude-code"], [("every line]", "y")])
+    assert code == 0 and install.state("claude-code") == "added" and "Added." in shown
+
+
+def test_project_that_switches_hooks_off_is_reported(lab, capsys):
+    install.apply(install.plan("claude-code", True))
+    lab.start("s")
+    assert "switches off" not in capsys.readouterr().err
+    lab.put(".claude/settings.local.json", '{"disableAllHooks": true}')
+    assert cli.main(["check"]) == 1 and "settings.local.json switches off all hooks" in capsys.readouterr().err

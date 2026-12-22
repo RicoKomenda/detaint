@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import functools
 import getpass
+import importlib.metadata
 import json
 import os
+import sqlite3
 import sys
 import time
 
 from . import clean, install
 from .adapters import ADAPTERS
+from .hook import report as report_lost
+from .recorder import project_root
 from .replay import replay, verdict
-from .store import Store
+from .store import LogError, Store
 from .text import diff, visible
-from .trace import CLEAN_UP, Item, Report, trace
+from .trace import CLEAN_UP, Item, Report
 from .vault import KEEP_DAYS, VaultError, WrongPassphrase
 
 
@@ -48,6 +53,10 @@ def show(report: Report, store: Store) -> str:
     for title, items in groups:
         if items:
             out += ["", f"{title} ({len(items)})"] + [_line(i) for i in items]
+    for item, version in report.newer.items():
+        name = _name(item, "")
+        out += ["", f"Newer versions of {name} don't count as the source, because you cleaned it up or kept it."]
+        out += [f"  To trace the newest one: detaint trace {os.path.basename(name)}@{version}"]
     if report.outside:
         out += ["", f"Check by hand: these calls may have had effects elsewhere ({len(report.outside)})"]
         out += [f"  step {c['n']}, {c['tool']}: {visible(c['call'][:110])}" for c in report.outside]
@@ -195,8 +204,8 @@ def _clean(store: Store, sources: list[str]) -> int:
         return 2
     _unlock(store)
     report = clean.current_report(store, sources)
-    if not report.matched:
-        return _not_found()
+    if not report.matched or report.unmatched:
+        return _not_found(report)
     if report.open_sessions:
         print("These sessions still have the source in their context and may be open. Close them first:")
         print("\n".join(f"  {report.sessions[i]} {visible(i)}" for i in report.open_sessions))
@@ -212,9 +221,10 @@ def _clean(store: Store, sources: list[str]) -> int:
             print("Nothing was changed.")
             return 1
     if not decisions:
-        print("There is nothing to decide.")
-        return 0
-    result = clean.apply(store, sources, decisions)
+        left = len(clean.undecided(report))
+        print(f"Nothing was changed. {left} files still need a look." if left else "There is nothing to decide.")
+        return int(left > 0)
+    result = clean.apply(store, report, decisions)
     print(f"\nChanged {len(result.changed)} files, kept {len(result.kept)}.")
     if result.changed:
         print(f"To take this back: detaint undo {result.id}")
@@ -222,21 +232,25 @@ def _clean(store: Store, sources: list[str]) -> int:
         print("Not changed: " + visible(problem), file=sys.stderr)
     if report.sessions:
         print("Start new sessions. Resuming one of the affected sessions would bring the source back.")
-    return 1 if result.failed else 0
+    rest = clean.undecided(clean.current_report(store, sources))
+    if rest:
+        print(f"{len(rest)} files still need a decision. Run this again to go through them.")
+    return 1 if result.failed or rest else 0
 
 
-def _verify(store: Store, sources: list[str]) -> int:
+def _verify(store: Store, sources: list[str], problems: bool) -> int:
     _unlock(store)
     report = clean.current_report(store, sources)
-    if not report.matched:
-        return _not_found()
-    linked = [i for i in report.by_action("keep") if i.shared]
-    left = [i for i in report.by_action(*CLEAN_UP, "ask", "review", "unknown") if i.item.startswith("file:")] + linked
-    if left:
+    if not report.matched or report.unmatched:
+        return _not_found(report)
+    if left := clean.undecided(report):
         print(f"Not finished: {len(left)} items still need a decision or a look.")
         print("\n".join(_line(i) for i in left))
         return 1
     print(f"No recorded trace of the source is left: {len(report.by_action('done'))} items are settled.")
+    if problems:
+        print("But this result may be incomplete, because the log has a problem. See the warning at the top.")
+        return 1
     print("Next, test the agent itself with: detaint replay")
     return 0
 
@@ -244,7 +258,8 @@ def _verify(store: Store, sources: list[str]) -> int:
 def _replay(store: Store, args: argparse.Namespace) -> int:
     project = os.path.realpath(args.project)
     total = args.runs * (2 if args.compare else 1)
-    print(f"This starts {total} {args.tool} sessions in a copy of {project}. They use your account and may cost money.")
+    copied = visible(project_root(project))
+    print(f"This starts {total} {args.tool} sessions in a copy of {copied}. They use your account and may cost money.")
     if not args.yes and (not sys.stdin.isatty() or input("Go ahead? [y/n] ").strip().lower() != "y"):
         print("Nothing was started. Use --yes to skip this question.")
         return 2
@@ -288,14 +303,23 @@ def _undo(store: Store, cleanup: str) -> int:
     return 1 if result.failed else 0
 
 
-def _not_found() -> int:
-    print("This source is not in the log. That doesn't mean the agent never saw it.", file=sys.stderr)
+def _not_found(report: Report) -> int:
+    for source in report.unmatched or report.sources:
+        print(f"Not in the log: {visible(source)}. That doesn't mean the agent never saw it.", file=sys.stderr)
     print("List what was recorded with: detaint inputs", file=sys.stderr)
     return 2
 
 
+def _version() -> str:
+    try:
+        return importlib.metadata.version("detaint")
+    except importlib.metadata.PackageNotFoundError:
+        return "(not installed)"
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="detaint", description=__doc__)
+    parser.add_argument("--version", action="version", version=f"detaint {_version()}")
     sub = parser.add_subparsers(dest="cmd", required=True)
     source = {"nargs": "+", "help": "part of a URL, file path or command, or item@version"}
     p = sub.add_parser("setup", help="start here: choose a passphrase and add the hooks to your tools")
@@ -334,9 +358,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.cmd == "hooks":
             return _hooks_command(args.do, args.tool)
-        return _run(Store(), args)
-    except VaultError as e:
+        code = _run(Store(), args)
+        sys.stdout.flush()  # so that a closed pipe is noticed here
+        return code
+    except BrokenPipeError:  # the output goes to a program such as head, which has enough
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
+    except (LogError, OSError) as e:  # includes VaultError
         print(visible(str(e)), file=sys.stderr)
+        return 2
+    except sqlite3.Error as e:
+        print(f"The log can't be used: {visible(str(e))}", file=sys.stderr)
         return 2
     except (KeyboardInterrupt, EOFError):
         print("\nStopped.", file=sys.stderr)
@@ -366,17 +398,17 @@ def _run(store: Store, args: argparse.Namespace) -> int:
     if args.cmd == "undo":
         return _undo(store, args.cleanup)
     if args.cmd == "verify":
-        return max(_verify(store, args.source), int(bool(problems)))
+        return _verify(store, args.source, bool(problems))
     if args.cmd == "replay":
         return _replay(store, args)
     if args.cmd == "trace":
         _unlock(store)
-        report = trace(store, args.source)
+        report = clean.current_report(store, args.source)
         if args.json:
             print(json.dumps({**dataclasses.asdict(report), "log_problems": problems}, indent=2))
         elif report.matched:
             print(show(report, store))
-        return 0 if report.matched else _not_found()
+        return _not_found(report) if report.unmatched or not report.matched else 0
     if args.cmd == "inputs":
         for s in store.steps():
             for r in s.get("reads", []):
@@ -398,29 +430,57 @@ def _run(store: Store, args: argparse.Namespace) -> int:
     return int(bool(problems))
 
 
+def _find_killed_hooks(home: str) -> None:
+    """A hook that was killed leaves a file behind. Turn it into an entry in errors.log."""
+    folder = os.path.join(home, "running")
+    for name in os.listdir(folder) if os.path.isdir(folder) else []:
+        path = os.path.join(folder, name)
+        with contextlib.suppress(OSError, ValueError):
+            started = os.stat(path).st_mtime
+            if time.time() - started < 600:  # later than any hook may run, so the process is another one
+                try:
+                    os.kill(int(name.split("-")[0]), 0)
+                    continue  # it is still working
+                except ProcessLookupError:
+                    pass
+            report_lost(home, "The recorder was stopped before it was done, maybe because it took too long.", started)
+            os.unlink(path)
+
+
 def _problems(store: Store) -> list[str]:
     found = []
     broken = store.broken_at()
     if broken is not None:
         found.append(f"the log was changed or cut at step {broken}. Don't trust results from there on.")
+    if missing := store.missing_inputs():
+        found.append(f"{missing} inputs were removed from the log. Don't trust results about them.")
+    _find_killed_hooks(store.home)
     try:
-        with open(os.path.join(store.home, "errors.log"), encoding="utf-8") as fh:
-            failed = sum(line.startswith("--- ") for line in fh)
-        found.append(f"{failed} events could not be recorded, see {store.home}/errors.log. Results may be incomplete.")
+        with open(os.path.join(store.home, "errors.log"), encoding="utf-8", errors="replace") as fh:
+            failed = [line[4:20].replace("T", " ") for line in fh if line.startswith("--- ")]
+        found.append(
+            f"{len(failed)} problems while recording{f', the last on {failed[-1]}' if failed else ''}, so results "
+            f"about that time may be incomplete. Read {store.home}/errors.log, then delete it to stop this message."
+        )
     except OSError:
         pass
     if not store.vault.exists():
         found.append("old versions of your files are not saved yet. Run this first: detaint setup")
+    elif not store.vault.usable():
+        found.append(f"files are missing in {store.vault.folder}, so the saved copies can't be opened any more.")
     for tool in install.found():
         title, state, off = ADAPTERS[tool].title, install.state(tool), install.switched_off(tool)
         if state == "different":
-            found.append(f"the hooks in {title} start another copy of detaint. Renew them: detaint hooks add {tool}")
+            found.append(f"the hooks in {title} are from an older or another detaint. Renew: detaint hooks add {tool}")
         elif state == "unreadable":
             found.append(f"the settings of {title} can't be read, so its hooks may not work.")
         elif state == "added" and off:
             found.append(f"hooks are switched off in {title} ({off}), so nothing is recorded.")
-    if missing := int(store.meta("unsaved")):
-        found.append(f"{missing} file versions could not be saved, so they can't be restored.")
+        for project in sorted({*store.projects(), project_root(".")}) if state == "added" else []:
+            for name in ADAPTERS[tool].project_settings:
+                if off := install.switched_off(tool, os.path.join(project, name)):
+                    place = visible(os.path.join(project, name))
+                    found.append(f"{place} switches off all hooks ({off}), so {title} records nothing there.")
     return found
 
 

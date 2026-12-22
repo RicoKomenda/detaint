@@ -37,6 +37,12 @@ class Vault:
     def exists(self) -> bool:
         return os.path.exists(self.public)
 
+    def usable(self) -> bool:
+        try:
+            return {"salt", "rounds", "keep_days"} <= set(self.settings()) and os.path.exists(self.private)
+        except (OSError, ValueError):
+            return False
+
     def settings(self) -> dict[str, int | str]:
         with open(os.path.join(self.folder, "settings.json"), encoding="utf-8") as fh:
             return dict(json.load(fh))
@@ -49,6 +55,17 @@ class Vault:
             raise VaultError("there is already a key")
         folder = f"{self.folder}.{os.getpid()}"
         os.mkdir(folder, 0o700)
+        try:
+            secret = self._make(folder, passphrase, keep_days)
+            os.rename(folder, self.folder)
+        except BaseException:
+            for name in os.listdir(folder):
+                os.unlink(os.path.join(folder, name))
+            os.rmdir(folder)
+            raise
+        self.secret = secret
+
+    def _make(self, folder: str, passphrase: str, keep_days: int) -> bytes:
         settings: dict[str, int | str] = {"salt": os.urandom(16).hex(), "rounds": ROUNDS, "keep_days": keep_days}
         self._write_settings(folder, settings)
         secret = _stretch(passphrase, settings)
@@ -58,8 +75,7 @@ class Vault:
                  "-out", private, data=secret)  # fmt: skip
         _openssl("req", "-x509", "-new", "-key", private, "-passin", "stdin", "-sha256", "-days", "36500", "-subj",
                  "/CN=detaint", "-out", public, data=secret)  # fmt: skip
-        os.rename(folder, self.folder)
-        self.secret = secret
+        return secret
 
     @staticmethod
     def _write_settings(folder: str, settings: dict[str, int | str]) -> None:

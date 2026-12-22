@@ -23,8 +23,10 @@ class Codex(HookAdapter):
     name = "codex"
     title = "Codex"
     program = "codex"
+    folder_variable = "CODEX_HOME"
     timeouts = {"SessionEnd": 3}  # the most that Codex allows
     hooks_off = r"^\[features\][^\[]*?^\s*((?:codex_)?hooks\s*=\s*false)"
+    project_settings = (".codex/config.toml",)
     after_adding = "One more step: start Codex, type /hooks and approve them. Codex doesn't run new hooks before that."
     events = (
         "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "SubagentStart", "SubagentStop", "PostCompact",

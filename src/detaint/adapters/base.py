@@ -16,7 +16,7 @@ KINDS = {
     "PostToolUse": "after", "PostToolUseFailure": "after", "SubagentStart": "sub_start", "SubagentStop": "sub_stop",
     "PostCompact": "compact", "Stop": "stop", "SessionEnd": "end",
 }  # fmt: skip
-HEREDOC = re.compile(r"(?<!<)<<-?[ \t]*(['\"]?)([A-Za-z_][\w.-]*)\1")
+HEREDOC = re.compile(r"""(?<!<)<<(?!<)(-?)[ \t]*((?:'[^'\n]*'|"[^"\n]*"|\\.|[^\s'"\\;&|<>()])+)""")
 REACHES_OUT = re.compile(
     r"\b(git\s+push|curl|wget|ssh|scp|rsync|nc|gh|glab|aws|az|gcloud|kubectl|terraform|docker\s+push|npm\s+publish|"
     r"twine|mail|sendmail)\b"
@@ -25,26 +25,37 @@ REACHES_OUT = re.compile(
 
 def text_of(value: Any) -> str:
     """All strings in a tool result, whatever its shape."""
-    if isinstance(value, str):
-        return value
-    if isinstance(value, dict):
-        value = list(value.values())
-    if isinstance(value, list):
-        return "\n".join(t for t in map(text_of, value) if t)
-    return ""
+    found, todo = [], [value]
+    while todo:  # not recursive, because a hostile server can nest its answer very deeply
+        value = todo.pop()
+        if isinstance(value, str):
+            found.append(value)
+        elif isinstance(value, dict):
+            todo += reversed(list(value.values()))
+        elif isinstance(value, list):
+            todo += reversed(value)
+    return "\n".join(t for t in found if t)
 
 
 def without_texts(command: str) -> str:
     """Leave out text that a command writes into files (cat > file << EOF), because commands are stored unencrypted."""
     lines: list[str] = []
-    ends: list[str] = []
-    for line in command.split("\n"):
-        if not ends:
-            lines.append(line)
-            ends = [tag for _, tag in HEREDOC.findall(line)]
-            lines += ["[text not stored]"] * bool(ends)
-        elif line.strip() == ends[0]:
-            lines.append(ends.pop(0))
+    ends: list[tuple[str, str]] = []
+    rest = command.split("\n")
+    for number, line in enumerate(rest, 1):
+        if ends:
+            dash, tag = ends[0]
+            if (line.lstrip("\t") if dash else line) == tag:
+                lines.append(line)
+                ends.pop(0)
+            continue
+        lines.append(line)
+        for dash, word in HEREDOC.findall(line):
+            tag = re.sub(r"\\(.)|['\"]", r"\1", word)
+            if word[0].isdigit() and tag not in (x.strip() for x in rest[number:]):
+                continue  # a calculation: $((1 << 4))
+            ends.append((dash, tag))
+        lines += ["[text not stored]"] * bool(ends)
     return "\n".join(lines)
 
 
@@ -52,9 +63,11 @@ class HookAdapter:
     name = ""
     title = ""
     program = ""
+    folder_variable = ""  # names the tool's own folder
     events: tuple[str, ...] = ()
     timeouts: dict[str, int] = {}  # seconds, for events that need another limit than the usual 60
     hooks_off = ""  # finds the setting that switches off all hooks
+    project_settings: tuple[str, ...] = ()  # files of a project that may contain this setting too
     after_adding = ""  # what the user still has to do
     blind_spots: tuple[str, ...] = ()
     edit_tools: tuple[str, ...] = ()
@@ -72,7 +85,8 @@ class HookAdapter:
         elif kind == "load":
             ev.reads = [Read(path=raw["file_path"])]
         elif kind == "prompt":
-            ev.reads = [Read(item=f"prompt:{ev.session}", text=raw.get("prompt") or "")]
+            prompt = str(raw.get("prompt") or "")
+            ev.reads = [Read(item=f"prompt:{ev.session}", text=prompt), *self.attached(prompt)]
         elif kind == "compact":
             ev.summary = raw.get("compact_summary") or ""
         elif kind in ("before", "after"):
@@ -82,7 +96,7 @@ class HookAdapter:
     def _tool_call(self, ev: Event, raw: dict[str, Any]) -> None:
         tool, given = raw.get("tool_name", ""), raw.get("tool_input")
         args: dict[str, Any] = given if isinstance(given, dict) else {}
-        result = text_of(raw.get("tool_response"))
+        result = text_of([raw.get("tool_response"), raw.get("error")])  # failed calls have an error instead
         ev.call = str(raw.get("tool_use_id", ""))
         ev.writes = tool not in self.read_only
         command = str(args.get("command", ""))
@@ -120,6 +134,10 @@ class HookAdapter:
     def loaded_at_start(self, raw: dict[str, Any]) -> list[str]:
         """Files the tool puts into every new session without reporting it."""
         raise NotImplementedError
+
+    def attached(self, prompt: str) -> list[Read]:
+        """Files that the tool adds to a prompt without reporting it."""
+        return []
 
     def edited_files(self, args: dict[str, Any]) -> list[str]:
         raise NotImplementedError
