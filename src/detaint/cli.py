@@ -24,7 +24,9 @@ from .vault import KEEP_DAYS, VaultError, WrongPassphrase
 def hooks(tool: str) -> str:
     """Settings that send every event of a tool to the recorder. Printed only, never installed."""
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hook.py")
-    command = f"{shlex.quote(sys.executable)} -I {shlex.quote(script)} {tool}"
+    # The recorder itself always ends with 0. If it was moved or removed, Python ends with 2, and agents read that as
+    # "block this step". With 1 they show an error and go on.
+    command = f"{shlex.quote(sys.executable)} -I {shlex.quote(script)} {tool} || exit 1"
     entry = [{"hooks": [{"type": "command", "command": command, "timeout": 60}]}]
     return json.dumps({"hooks": dict.fromkeys(ADAPTERS[tool].events, entry)}, indent=2)
 

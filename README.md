@@ -30,6 +30,7 @@ alias detaint="PYTHONPATH='$PWD/src' python3 -m detaint"
 
    Then print the hook settings and add them to your tool's settings yourself: `~/.claude/settings.json` for Claude Code,
    `~/.codex/hooks.json` for Codex. Codex asks you to review new hooks with `/hooks`.
+   If you move or remove detaint, change or delete these settings too. Until then, nothing is recorded.
 
    ```bash
    detaint hooks claude-code

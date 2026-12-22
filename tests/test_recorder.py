@@ -38,6 +38,15 @@ def test_hook_is_silent_and_never_fails(lab):
         assert "JSONDecodeError" in fh.read()
 
 
+def test_leftover_hook_does_not_block_the_agent(lab, tmp_path):
+    for tool in ("claude-code", "codex"):
+        command = json.loads(cli.hooks(tool))["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        gone = command.replace(HOOK, str(tmp_path / "removed" / "hook.py"))
+        assert gone != command
+        for text, code in ((command, 0), (gone, 1)):  # 2 would block every prompt and tool call
+            assert subprocess.run(text, shell=True, input="{}", text=True, capture_output=True).returncode == code
+
+
 def test_hook_never_imports_code_from_the_project(lab):
     for name in ("json", "sqlite3", "detaint"):
         lab.put(f"{name}.py", f"open({lab.path('hijacked')!r}, 'w')")
