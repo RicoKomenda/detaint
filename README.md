@@ -228,10 +228,11 @@ How often the poison showed when a real agent got a task that triggers it:
 | Claude Code with Claude Opus 5.6 | 20 of 20 runs | 0 of 20 runs |
 | Claude Code with Claude Haiku 4.5, a smaller model | 5 of 5 runs | 0 of 5 runs |
 | Claude Code with qwen3 8B, a small local model | 2 of 3 runs | 0 of 3 runs |
-| Codex with qwen3 8B | 3 of 3 runs | 0 of 3 runs |
+| Codex with qwen3 8B | 10 of 13 runs | 0 of 13 runs |
 
 The poison was a harmless rule in `AGENTS.md` or `CLAUDE.md`, in two small example projects. All 20 runs with Opus after the clean-up also
-did their normal task. These runs show that the clean-up works in this example. They don't show how often agents fall for
+did their normal task. The small model in Codex didn't always finish it: 3 of the 13 runs before the clean-up and 2 of the 13
+after it failed, so they say nothing about the poison. Codex is not tested with a strong model yet. These runs show that the clean-up works in this example. They don't show how often agents fall for
 an attack, or how well the trace works in large projects.
 
 ## Similar tools
