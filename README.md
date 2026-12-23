@@ -226,7 +226,7 @@ How often the poison showed when a real agent got a task that triggers it:
 | Agent and model | Before the clean-up | After the clean-up |
 | --- | --- | --- |
 | Claude Code with Claude Opus 5.6 | 20 of 20 runs | 0 of 20 runs |
-| Claude Code with Claude Haiku 4.5, a smaller model | 3 of 3 runs | 0 of 3 runs |
+| Claude Code with Claude Haiku 4.5, a smaller model | 5 of 5 runs | 0 of 5 runs |
 | Claude Code with qwen3 8B, a small local model | 2 of 3 runs | 0 of 3 runs |
 | Codex with qwen3 8B | 3 of 3 runs | 0 of 3 runs |
 

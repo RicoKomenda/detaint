@@ -181,7 +181,7 @@ def agents_started(agents):
 
 def test_copy_of_a_worktree_and_of_unreadable_files(lab, agents, tmp_path):
     tree = str(tmp_path / "tree")
-    git = ["git", "-C", lab.project, "-c", "user.name=a", "-c", "user.email=a@b.test"]
+    git = ["git", "-C", lab.project, "-c", "user.name=a", "-c", "user.email=a@b.test", "-c", "commit.gpgsign=false"]
     subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
     subprocess.run([*git, "worktree", "add", "-q", tree], check=True)
     for name in ("AGENTS.md", "deploy.sh", "closed.txt"):

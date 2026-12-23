@@ -175,7 +175,9 @@ def _follow(store: Store, sources: list[str], removed: set[Version]) -> tuple[Re
                 status, because, how = "cleaned", "cleaned up", RECORDED
                 if old in unsure and w["before"] not in (None, empty):
                     cleaned.add(old)
-                approve(new, s["n"])
+                before = settled.setdefault(w["item"], 0)
+                if new not in unsure and new not in removed:  # else nobody had decided about this version
+                    approve(new, before)
             elif decided and new not in clean:
                 status, because, how = "affected", "the clean-up was undone", RECORDED
                 settled.pop(w["item"], None)
@@ -293,7 +295,13 @@ def _open(changes: list[Change], decided: int) -> list[Change]:
     left: list[Change] = []
     led_to: dict[str | None, list[Change]] = {}  # version -> the changes that were still open when it was made
     for c in changes:
-        left = led_to.get(c.version, []) if c.status == "back" else [] if c.status == "cleaned" else [*left, c]
+        if c.status == "back":
+            left = led_to.get(c.version, [])
+        elif c.status == "cleaned":  # it took out the affected changes, but not an earlier one of unknown origin
+            first = next((n for n, x in enumerate(left) if x.status in ("affected", "built on affected", "source")), 0)
+            left = [x for x in left[:first] if x.status == "unknown origin" and c.version is not None]
+        else:
+            left = [*left, c]
         led_to[c.version] = left
     return [c for c in left if c.n > decided]
 

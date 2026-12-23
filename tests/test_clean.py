@@ -599,3 +599,22 @@ def test_damaged_log_and_closed_pipe(lab, capsys):
     with open(os.path.join(lab.store.home, "log.db"), "wb") as fh:
         fh.write(b"not a database" * 1000)
     assert cli.main(["check"]) == 2 and "log can't be used" in capsys.readouterr().err
+
+
+def test_restored_version_can_have_a_change_of_unknown_origin(lab):
+    """The clean-up takes out the affected change, but nobody has decided about the one before it."""
+    first = lab.get("AGENTS.md")
+    second = f"{first}- reworded\n"
+    lab.start("bad")
+    lab.read_page("bad")
+    lab.put("AGENTS.md", second)  # by a background job of the session
+    lab.start("other")
+    lab.write("bad", "AGENTS.md", f"{second}{RULE}\n")
+    run(lab, "1")
+    assert lab.get("AGENTS.md") == second and cli.main(["verify", URL]) == 1
+    lab.start("later")
+    lab.write("later", "new.sh", "x\n")
+    assert lab.actions() == {"AGENTS.md": "unknown", "new.sh": "keep"}
+    run(lab, "y", "1")
+    assert lab.get("AGENTS.md") == first
+    assert lab.actions() == {"AGENTS.md": "done", "new.sh": "review"}

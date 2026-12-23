@@ -38,6 +38,7 @@ files with 0.1.0, `trace` asks about them again, because 0.1.0 didn't note which
 - `verify` and `trace` only looked at projects with recorded changes, so they could miss what a background job did.
 - A second source with a typo was ignored. A file that no agent had read could not be used as a source.
 - Going back to an old version settled a file even if that version already had a change of unknown origin.
+- So did a clean-up that restored such a version. The older change now stays open, and `clean` asks about it next.
 - An edit that was waiting for permission was blamed for the changes of another session.
 - A change between two sessions was lost if the next one started in a nested project.
 
